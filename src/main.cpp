@@ -1,0 +1,3390 @@
+/*
+#include "discovery.h"
+#include "crypto.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <wincrypt.h>
+
+#include <atomic>
+#include <cstdio>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+static std::atomic<bool> g_running{true};
+static std::mutex g_peersMutex;
+static std::unordered_map<SOCKET, std::string> g_peers;
+static std::mutex g_sendMutex;
+
+struct PeerSession {
+    SOCKET sock = INVALID_SOCKET;
+    std::string ip;
+    std::array<unsigned char, crypto_ns::KEY_BYTES> sessionKey{};
+};
+static std::unordered_map<SOCKET, std::shared_ptr<PeerSession>> g_sessions;
+
+static bool recvAll(SOCKET s, void* buf, int len) {
+    char* p = static_cast<char*>(buf);
+    int got = 0;
+    while (got < len) {
+        int n = recv(s, p + got, len - got, 0);
+        if (n <= 0) return false;
+        got += n;
+    }
+    return true;
+}
+
+static bool sendAll(SOCKET s, const void* buf, int len) {
+    const char* p = static_cast<const char*>(buf);
+    int sent = 0;
+    while (sent < len) {
+        int n = send(s, p + sent, len - sent, 0);
+        if (n <= 0) return false;
+        sent += n;
+    }
+    return true;
+}
+
+static bool sendFrame(SOCKET s, uint8_t type,
+                      const unsigned char* payload, size_t len) {
+    if (len > (1u << 20)) return false;
+    std::lock_guard<std::mutex> lk(g_sendMutex);
+    uint32_t netLen = htonl(static_cast<uint32_t>(len + 1));
+    if (!sendAll(s, &netLen, 4)) return false;
+    if (!sendAll(s, &type, 1)) return false;
+    if (len && !sendAll(s, payload, static_cast<int>(len))) return false;
+    return true;
+}
+
+static bool recvFrame(SOCKET s, uint8_t& type, std::vector<unsigned char>& payload) {
+    uint32_t netLen = 0;
+    if (!recvAll(s, &netLen, 4)) return false;
+    uint32_t len = ntohl(netLen);
+    if (len == 0 || len > (1u << 20)) return false;
+
+    if (!recvAll(s, &type, 1)) return false;
+    payload.resize(len - 1);
+    if (!payload.empty() && !recvAll(s, payload.data(), static_cast<int>(payload.size())))
+        return false;
+    return true;
+}
+
+static bool doHandshake(SOCKET s, bool isServer,
+                        std::array<unsigned char, crypto_ns::KEY_BYTES>& outKey) {
+    try {
+        auto kp = crypto_ns::generateKeyPair();
+
+        if (!sendAll(s, kp.publicKey.data(), crypto_ns::PUB_BYTES)) return false;
+
+        unsigned char peerPub[crypto_ns::PUB_BYTES];
+        if (!recvAll(s, peerPub, crypto_ns::PUB_BYTES)) return false;
+
+        outKey = crypto_ns::deriveSessionKey(kp, peerPub, isServer);
+        return true;
+    } catch (const std::exception& e) {
+        printf("[crypto] handshake failed: %s\n", e.what());
+        return false;
+    }
+}
+
+static void readerLoop(std::shared_ptr<PeerSession> session) {
+    SOCKET s = session->sock;
+    std::vector<unsigned char> payload;
+
+    while (g_running.load()) {
+        uint8_t type = 0;
+        if (!recvFrame(s, type, payload)) break;
+
+        if (type != 0x10) {
+            printf("[%s] unknown frame type %u\n", session->ip.c_str(), type);
+            continue;
+        }
+
+        try {
+            std::string plain = crypto_ns::decryptToString(
+                session->sessionKey, payload.data(), payload.size());
+            printf("[%s] %s\n", session->ip.c_str(), plain.c_str());
+        } catch (const std::exception& e) {
+            printf("[%s] decrypt failed: %s\n", session->ip.c_str(), e.what());
+            break; 
+        }
+    }
+
+    printf("[%s] disconnected\n", session->ip.c_str());
+    closesocket(s);
+    {
+        std::lock_guard<std::mutex> lk(g_peersMutex);
+        g_peers.erase(s);
+        g_sessions.erase(s);
+    }
+    pushStateToJs();
+}
+
+static void registerSession(SOCKET s, const std::string& ip,
+                            const std::array<unsigned char, crypto_ns::KEY_BYTES>& key) {
+    auto session = std::make_shared<PeerSession>();
+    session->sock = s;
+    session->ip = ip;
+    session->sessionKey = key;
+
+    {
+        std::lock_guard<std::mutex> lk(g_peersMutex);
+        g_peers[s] = ip;
+        g_sessions[s] = session;
+    }
+    std::thread(readerLoop, session).detach();
+    auto cipher = crypto_ns::encryptString(key, "hello from " + ip);
+    sendFrame(s, 0x10, cipher.data(), cipher.size());
+    printf("[test] sent encrypted hello to %s\n", ip.c_str());
+}
+
+int main() {
+    SetConsoleOutputCP(CP_UTF8);
+
+    if (!crypto_ns::init()) {
+        printf("[crypto] sodium_init failed\n");
+        return 1;
+    }
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        printf("[net] WSAStartup failed\n");
+        return 1;
+    }
+
+    const int TCP_PORT = 45676;
+
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock == INVALID_SOCKET) { printf("[net] socket failed\n"); return 1; }
+
+    int opt = 1;
+    setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<u_short>(TCP_PORT));
+
+    if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(listenSock, SOMAXCONN) == SOCKET_ERROR) {
+        printf("[net] bind/listen %d failed: %d\n", TCP_PORT, WSAGetLastError());
+        closesocket(listenSock);
+        return 1;
+    }
+
+    discovery_ns::set_name("TEST");
+    discovery_ns::start(TCP_PORT);
+    discovery_ns::set_listening(true);
+
+    std::thread acceptThread([listenSock] {
+        while (g_running.load()) {
+            sockaddr_in peer{};
+            int plen = sizeof(peer);
+            SOCKET s = accept(listenSock, reinterpret_cast<sockaddr*>(&peer), &plen);
+            if (s == INVALID_SOCKET) {
+                if (!g_running.load()) break;
+                Sleep(50);
+                continue;
+            }
+
+            char ip[64];
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            printf("[accept] %s\n", ip);
+
+            std::array<unsigned char, crypto_ns::KEY_BYTES> key{};
+            if (!doHandshake(s, true, key)) {
+                closesocket(s);
+                continue;
+            }
+            registerSession(s, ip, key);
+        }
+    });
+
+    std::unordered_map<std::string, ULONGLONG> lastTry;
+
+    while (g_running.load()) {
+        auto devices = discovery_ns::get_devices();
+        ULONGLONG now = GetTickCount64();
+
+        for (const auto& d : devices) {
+            auto it = lastTry.find(d.id);
+            if (it != lastTry.end() && now - it->second < 5000) continue;
+
+            bool alreadyConnected = false;
+            {
+                std::lock_guard<std::mutex> lk(g_peersMutex);
+                for (const auto& kv : g_peers) {
+                    if (kv.second == d.ip) { alreadyConnected = true; break; }
+                }
+            }
+            if (alreadyConnected) continue;
+
+            lastTry[d.id] = now;
+
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) continue;
+
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(static_cast<u_short>(d.port));
+            inet_pton(AF_INET, d.ip.c_str(), &dst.sin_addr);
+
+            if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
+                printf("[connect] %s:%d ok\n", d.ip.c_str(), d.port);
+
+                std::array<unsigned char, crypto_ns::KEY_BYTES> key{};
+                if (!doHandshake(s, false, key)) {
+                    closesocket(s);
+                    continue;
+                }
+                registerSession(s, d.ip, key);
+            } else {
+                closesocket(s);
+            }
+        }
+
+        Sleep(1000);
+    }
+
+    g_running.store(false);
+    discovery_ns::set_listening(false);
+    discovery_ns::stop();
+
+    if (acceptThread.joinable()) acceptThread.join();
+    closesocket(listenSock);
+    WSACleanup();
+    return 0;
+}
+*/
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <objbase.h>
+#include <shlwapi.h>
+
+#include "discovery.h"
+#include "crypto.h"
+#include "webchat_bridge.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shlwapi.lib")
+
+static std::atomic<bool> g_running{true};
+static std::mutex g_peersMutex;
+static std::unordered_map<SOCKET, std::string> g_peers;
+static std::mutex g_sendMutex;
+static std::mutex g_statePushMutex;
+static std::string g_lastStateJson;
+static std::mutex g_retractableMessagesMutex;
+static std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+    g_retractableMessages;
+
+struct PeerSession {
+    SOCKET sock = INVALID_SOCKET;
+    std::string ip;
+    std::array<unsigned char, crypto_ns::KEY_BYTES> rxKey{};
+    std::array<unsigned char, crypto_ns::KEY_BYTES> txKey{};
+};
+static std::unordered_map<SOCKET, std::shared_ptr<PeerSession>> g_sessions;
+
+static std::mutex g_uiMutex;
+static std::string g_displayName = "User";
+
+static WebChatBridge g_bridge;
+static std::atomic<HWND> g_hwnd{nullptr};
+static std::atomic<bool> g_appLocked{false};
+static std::atomic<bool> g_appLockEnabled{false};
+static std::atomic<bool> g_networkStarted{false};
+static bool g_appLockConfigError = false;
+static std::string g_appLockHash;
+static std::mutex g_historyPersistMutex;
+static SOCKET g_listenSock = INVALID_SOCKET;
+static std::thread g_acceptThread;
+
+static std::atomic<bool> g_desktopNotificationsEnabled{true};
+static constexpr UINT WM_APP_NATIVE_NOTIFICATION = WM_APP + 2;
+static constexpr UINT_PTR DESKTOP_NOTIFICATION_TIMER = 20;
+static constexpr UINT_PTR TOAST_ANIMATION_TIMER = 1;
+static constexpr ULONGLONG DESKTOP_NOTIFICATION_COOLDOWN_MS = 3500;
+static HWND g_toastWindow = nullptr;
+static ICoreWebView2Environment* g_toastEnvironment = nullptr;
+static ICoreWebView2Controller* g_toastController = nullptr;
+static ICoreWebView2* g_toastWebView = nullptr;
+static bool g_toastPageReady = false;
+static bool g_toastEnvironmentRequested = false;
+static bool g_toastPendingDisplay = false;
+static bool g_toastWindowClassRegistered = false;
+static std::string g_notificationPosition = "top-right";
+static std::string g_notificationTheme = "system";
+static std::atomic<int> g_animationSpeedPercent{100};
+static bool g_toastFallbackDismissStarted = false;
+
+static UINT toastHideFallbackMs() {
+    const int speed = g_animationSpeedPercent.load();
+    return static_cast<UINT>((26000 + speed - 1) / speed);
+}
+static bool isValidNotificationPosition(const std::string& position) {
+    return position == "top-left" || position == "top-center" ||
+           position == "top-right" || position == "bottom-left" ||
+           position == "bottom-center" || position == "bottom-right";
+}
+static bool isValidNotificationTheme(const std::string& theme) {
+    return theme == "system" || theme == "light" || theme == "dark";
+}
+static std::string g_toastTitle;
+static std::string g_toastBody;
+static int g_pendingNotificationCount = 0;
+static std::string g_pendingNotificationTitle;
+static std::string g_pendingNotificationBody;
+static ULONGLONG g_lastNotificationTick = 0;
+static int g_toastX = 0;
+static int g_toastTargetY = 0;
+static int g_toastWidth = 344;
+static int g_toastHeight = 50;
+static std::wstring getExeDirW();
+static LRESULT CALLBACK toastWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+static bool applyToastWindowRegion(HWND window);
+static bool startNetworking();
+static void sendAppLockState();
+static bool loadAppLock();
+static bool persistAppLock(const std::string& hash);
+static bool verifyAppPassword(std::string password);
+static bool persistChatHistory(const std::string& json);
+static void sendChatHistory();
+
+struct NativeNotification {
+    std::string title;
+    std::string body;
+};
+
+static std::string jsonEscape(const std::string& s);
+static std::wstring utf8ToWide(const std::string& value) {
+    if (value.empty()) return {};
+    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                   static_cast<int>(value.size()), nullptr, 0);
+    if (size <= 0) return L"New message";
+    std::wstring result(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                        static_cast<int>(value.size()), &result[0], size);
+    return result;
+}
+
+static std::string truncateUtf8(const std::string& value, size_t maxBytes) {
+    std::string result = value.substr(0, maxBytes);
+    while (!result.empty() &&
+           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, result.data(),
+                               static_cast<int>(result.size()), nullptr, 0) <= 0) {
+        result.pop_back();
+    }
+    return result;
+}
+
+static std::string jsString(const std::string& value) {
+    return "\"" + jsonEscape(value) + "\"";
+}
+
+static std::string toastHtml() {
+    return R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--glass-surface:rgba(30,28,36,.92);--glass-border:rgba(255,255,255,.30);--on-glass:#fff;--on-glass-variant:rgba(255,255,255,.90);--accent:#d0bcff;--glass-highlight:rgba(255,255,255,.20);--toast-enter-duration:240ms;--toast-leave-duration:230ms}
+:root[data-theme="light"]{color-scheme:light;--glass-surface:rgba(250,248,255,.94);--glass-border:rgba(73,69,79,.20);--on-glass:#1d1b20;--on-glass-variant:#49454f;--accent:#6750a4;--glass-highlight:rgba(255,255,255,.75)}
+:root[data-theme="dark"]{color-scheme:dark}
+@media(prefers-color-scheme:light){:root:not([data-theme]){color-scheme:light;--glass-surface:rgba(250,248,255,.94);--glass-border:rgba(73,69,79,.20);--on-glass:#1d1b20;--on-glass-variant:#49454f;--accent:#6750a4;--glass-highlight:rgba(255,255,255,.75)}}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent;font:14px "Segoe UI",sans-serif;color:var(--on-glass);clip-path:inset(0 round 999px)}
+.card{width:calc(100% - 4px);height:calc(100% - 4px);margin:2px;display:flex;align-items:center;gap:10px;padding:0 8px 0 14px;border:1px solid var(--glass-border);border-radius:999px;background:var(--glass-surface);-webkit-backdrop-filter:blur(30px) saturate(170%);backdrop-filter:blur(30px) saturate(170%);box-shadow:inset 0 1px var(--glass-highlight),inset 0 -1px rgba(0,0,0,.08);opacity:0;transform:translateY(-9px) scale(.985);will-change:opacity,transform}
+.card.show{animation:enter var(--toast-enter-duration) cubic-bezier(.2,0,0,1) forwards}.card.hide{animation:leave var(--toast-leave-duration) cubic-bezier(.2,0,0,1) forwards}
+.card[data-edge="bottom"]{transform:translateY(9px) scale(.985)}
+.card[data-edge="bottom"].show{animation:enter-bottom var(--toast-enter-duration) cubic-bezier(.2,0,0,1) forwards}.card[data-edge="bottom"].hide{animation:leave-bottom var(--toast-leave-duration) cubic-bezier(.2,0,0,1) forwards}
+.dot{width:7px;height:7px;flex:none;border-radius:50%;background:var(--accent);box-shadow:0 0 10px color-mix(in srgb,var(--accent) 72%,transparent)}
+.title{max-width:92px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;line-height:20px}
+.body{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--on-glass-variant);line-height:20px}
+.close{display:grid;place-items:center;width:30px;height:30px;flex:none;padding:0;border:0;border-radius:50%;background:transparent;color:var(--on-glass-variant);font:20px/1 "Segoe UI",sans-serif;cursor:pointer}
+.close:hover{background:rgba(128,128,128,.16);color:var(--on-glass)}
+@keyframes enter{from{opacity:0;transform:translateY(-9px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes leave{from{opacity:1;transform:translateY(0) scale(1)}to{opacity:0;transform:translateY(-7px) scale(.985)}}
+@keyframes enter-bottom{from{opacity:0;transform:translateY(9px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes leave-bottom{from{opacity:1;transform:translateY(0) scale(1)}to{opacity:0;transform:translateY(7px) scale(.985)}}
+@media(prefers-reduced-motion:reduce){.card.show,.card.hide{animation-duration:1ms}}
+</style></head><body><div class="card" id="card" role="status" aria-live="polite"><span class="dot"></span><strong class="title" id="title"></strong><span class="body" id="body"></span><button class="close" id="close" aria-label="关闭">×</button></div><script>
+const card=document.getElementById("card"),title=document.getElementById("title"),body=document.getElementById("body");let timer=0;
+function post(value){if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(value)}
+window.setTheme=theme=>{if(theme==="light"||theme==="dark")document.documentElement.dataset.theme=theme;else document.documentElement.removeAttribute("data-theme")};
+window.setAnimationSpeed=value=>{const speed=Math.max(50,Math.min(200,Number(value)||100));document.documentElement.style.setProperty("--toast-enter-duration",`${24000/speed}ms`);document.documentElement.style.setProperty("--toast-leave-duration",`${23000/speed}ms`)};
+window.showNotice=(t,b,edge,theme,speed)=>{clearTimeout(timer);window.setAnimationSpeed(speed);window.setTheme(theme);title.textContent=t;body.textContent=b;card.dataset.edge=edge;card.classList.remove("hide","show");void card.offsetWidth;card.classList.add("show");timer=setTimeout(window.hideNotice,4400)};
+window.hideNotice=()=>{clearTimeout(timer);if(card.classList.contains("hide"))return;card.classList.remove("show");card.classList.add("hide")};
+card.addEventListener("animationend",event=>{if(event.target===card&&card.classList.contains("hide")){card.classList.remove("hide");post("dismiss")}});
+document.getElementById("close").addEventListener("click",event=>{event.stopPropagation();window.hideNotice()});
+card.addEventListener("click",event=>{if(event.target.id!=="close"){post("open");window.hideNotice()}});
+</script></body></html>)HTML";
+}
+
+static void displayToastNow() {
+    if (!g_toastWindow || !g_toastController || !g_toastWebView || !g_toastPageReady) return;
+    g_toastPendingDisplay = false;
+    g_toastFallbackDismissStarted = false;
+    RECT bounds{0, 0, g_toastWidth, g_toastHeight};
+    g_toastController->put_Bounds(bounds);
+    g_toastController->put_IsVisible(FALSE);
+    if (!SetWindowPos(g_toastWindow, HWND_TOPMOST, g_toastX, g_toastTargetY,
+                      g_toastWidth, g_toastHeight,
+                      SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)) {
+        printf("[notification] window positioning failed: %lu\n", GetLastError());
+        fflush(stdout);
+        return;
+    }
+    if (!applyToastWindowRegion(g_toastWindow)) {
+        printf("[notification] rounded window region update failed: %lu\n", GetLastError());
+        fflush(stdout);
+    }
+    g_toastController->put_IsVisible(TRUE);
+    const std::string script = "window.showNotice(" + jsString(g_toastTitle) + "," +
+                               jsString(g_toastBody) + "," +
+                               jsString(g_notificationPosition.rfind("bottom-", 0) == 0
+                                            ? "bottom" : "top") + "," +
+                               jsString(g_notificationTheme) + "," +
+                               std::to_string(g_animationSpeedPercent.load()) + ")";
+    g_toastWebView->ExecuteScript(utf8ToWide(script).c_str(), nullptr);
+    SetTimer(g_toastWindow, TOAST_ANIMATION_TIMER, 5200, nullptr);
+}
+
+static void initializeToastController();
+
+static bool applyToastWindowRegion(HWND window) {
+    HRGN roundedRegion = CreateRoundRectRgn(
+        0, 0, g_toastWidth + 1, g_toastHeight + 1, g_toastHeight, g_toastHeight);
+    if (!roundedRegion) return false;
+    if (!SetWindowRgn(window, roundedRegion, TRUE)) {
+        DeleteObject(roundedRegion);
+        return false;
+    }
+    return true;
+}
+
+static bool ensureToastWindow() {
+    if (!g_toastWindowClassRegistered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = toastWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"LanChatDesktopNotification";
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            printf("[notification] window class registration failed: %lu\n", GetLastError());
+            fflush(stdout);
+            return false;
+        }
+        g_toastWindowClassRegistered = true;
+    }
+
+    if (g_toastWindow) return true;
+    g_toastWindow = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"LanChatDesktopNotification", L"", WS_POPUP,
+        0, 0, g_toastWidth, g_toastHeight,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_toastWindow) {
+        printf("[notification] popup creation failed: %lu\n", GetLastError());
+        fflush(stdout);
+        return false;
+    }
+    if (!applyToastWindowRegion(g_toastWindow)) {
+        printf("[notification] rounded window region setup failed: %lu\n", GetLastError());
+        fflush(stdout);
+    }
+    return true;
+}
+
+static void updateToastPosition() {
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    HMONITOR monitor = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    const bool hasMonitor = GetMonitorInfoW(monitor, &monitorInfo) != FALSE;
+    const int left = hasMonitor ? monitorInfo.rcWork.left : 0;
+    const int top = hasMonitor ? monitorInfo.rcWork.top : 0;
+    const int right = hasMonitor ? monitorInfo.rcWork.right : GetSystemMetrics(SM_CXSCREEN);
+    const int bottom = hasMonitor ? monitorInfo.rcWork.bottom : GetSystemMetrics(SM_CYSCREEN);
+    const int workWidth = right - left;
+    g_toastWidth = std::max(1, std::min(344, workWidth - 24));
+    g_toastHeight = 50;
+    const bool leftAligned = g_notificationPosition == "top-left" ||
+                             g_notificationPosition == "bottom-left";
+    const bool rightAligned = g_notificationPosition == "top-right" ||
+                              g_notificationPosition == "bottom-right";
+    const bool bottomAligned = g_notificationPosition.rfind("bottom-", 0) == 0;
+    if (leftAligned) g_toastX = left + 12;
+    else if (rightAligned) g_toastX = right - g_toastWidth - 12;
+    else g_toastX = left + (workWidth - g_toastWidth) / 2;
+    g_toastTargetY = bottomAligned
+        ? bottom - g_toastHeight - 12
+        : top + 12;
+    if (g_toastTargetY < top) g_toastTargetY = top;
+    if (g_toastTargetY + g_toastHeight > bottom) {
+        g_toastTargetY = std::max(top, bottom - g_toastHeight);
+    }
+}
+
+static void prepareDesktopToast() {
+    if (!ensureToastWindow()) return;
+    initializeToastController();
+}
+
+static void showDesktopToast(const std::string& title, const std::string& body) {
+    g_toastTitle = title.empty() ? "LAN Chat" : truncateUtf8(title, 80);
+    g_toastBody = truncateUtf8(body, 220);
+    updateToastPosition();
+    if (!ensureToastWindow()) return;
+    g_toastPendingDisplay = true;
+    if (g_toastController) {
+        RECT bounds{0, 0, g_toastWidth, g_toastHeight};
+        g_toastController->put_Bounds(bounds);
+    }
+    if (g_toastPageReady) displayToastNow();
+    else initializeToastController();
+}
+
+static void hideToastWindowNow(HWND window) {
+    KillTimer(window, TOAST_ANIMATION_TIMER);
+    g_toastFallbackDismissStarted = false;
+    if (g_toastController) g_toastController->put_IsVisible(FALSE);
+    ShowWindow(window, SW_HIDE);
+}
+
+static void requestToastDismiss(HWND window) {
+    KillTimer(window, TOAST_ANIMATION_TIMER);
+    if (g_toastWebView && g_toastPageReady) {
+        g_toastFallbackDismissStarted = true;
+        g_toastWebView->ExecuteScript(L"window.hideNotice()", nullptr);
+        SetTimer(window, TOAST_ANIMATION_TIMER, toastHideFallbackMs(), nullptr);
+    } else {
+        hideToastWindowNow(window);
+    }
+}
+
+struct ToastWebMessageHandler : ICoreWebView2WebMessageReceivedEventHandler {
+    LONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (iid == IID_IUnknown || iid == IID_ICoreWebView2WebMessageReceivedEventHandler) {
+            *object = this; AddRef(); return S_OK;
+        }
+        *object = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG remaining = InterlockedDecrement(&refs);
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        LPWSTR message = nullptr;
+        if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message) {
+            const std::wstring value(message);
+            CoTaskMemFree(message);
+            if (value == L"dismiss") hideToastWindowNow(g_toastWindow);
+            else if (value == L"open") {
+                if (g_hwnd && IsWindow(g_hwnd)) {
+                    ShowWindow(g_hwnd, SW_RESTORE);
+                    SetForegroundWindow(g_hwnd);
+                }
+                requestToastDismiss(g_toastWindow);
+            }
+        }
+        return S_OK;
+    }
+};
+
+struct ToastNavigationHandler : ICoreWebView2NavigationCompletedEventHandler {
+    LONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (iid == IID_IUnknown || iid == IID_ICoreWebView2NavigationCompletedEventHandler) {
+            *object = this; AddRef(); return S_OK;
+        }
+        *object = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG remaining = InterlockedDecrement(&refs);
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) override {
+        g_toastPageReady = true;
+        if (g_toastPendingDisplay) displayToastNow();
+        return S_OK;
+    }
+};
+
+struct ToastControllerHandler : ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
+    LONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (iid == IID_IUnknown || iid == IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) {
+            *object = this; AddRef(); return S_OK;
+        }
+        *object = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG remaining = InterlockedDecrement(&refs);
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* controller) override {
+        if (FAILED(result) || !controller) {
+            printf("[notification] WebView2 controller creation failed: 0x%08lx\n", result);
+            fflush(stdout);
+            return S_OK;
+        }
+        g_toastController = controller;
+        controller->AddRef();
+        RECT bounds{0, 0, g_toastWidth, g_toastHeight};
+        controller->put_Bounds(bounds);
+        controller->put_IsVisible(FALSE);
+        ICoreWebView2Controller2* transparentController = nullptr;
+        if (SUCCEEDED(controller->QueryInterface(
+                IID_ICoreWebView2Controller2,
+                reinterpret_cast<void**>(&transparentController)))) {
+            COREWEBVIEW2_COLOR transparent{0, 0, 0, 0};
+            transparentController->put_DefaultBackgroundColor(transparent);
+            transparentController->Release();
+        }
+        controller->get_CoreWebView2(&g_toastWebView);
+        if (!g_toastWebView) return S_OK;
+        ToastWebMessageHandler* messageHandler = new ToastWebMessageHandler();
+        EventRegistrationToken messageToken{};
+        g_toastWebView->add_WebMessageReceived(messageHandler, &messageToken);
+        messageHandler->Release();
+        ToastNavigationHandler* navigationHandler = new ToastNavigationHandler();
+        EventRegistrationToken navigationToken{};
+        g_toastWebView->add_NavigationCompleted(navigationHandler, &navigationToken);
+        navigationHandler->Release();
+        g_toastWebView->NavigateToString(utf8ToWide(toastHtml()).c_str());
+        return S_OK;
+    }
+};
+
+struct ToastEnvironmentHandler : ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
+    LONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (iid == IID_IUnknown || iid == IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) {
+            *object = this; AddRef(); return S_OK;
+        }
+        *object = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG remaining = InterlockedDecrement(&refs);
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment* environment) override {
+        if (FAILED(result) || !environment) {
+            g_toastEnvironmentRequested = false;
+            printf("[notification] WebView2 environment creation failed: 0x%08lx\n", result);
+            fflush(stdout);
+            return S_OK;
+        }
+        g_toastEnvironment = environment;
+        environment->AddRef();
+        ToastControllerHandler* controllerHandler = new ToastControllerHandler();
+        HRESULT createResult = environment->CreateCoreWebView2Controller(g_toastWindow, controllerHandler);
+        controllerHandler->Release();
+        if (FAILED(createResult)) {
+            printf("[notification] WebView2 controller request failed: 0x%08lx\n", createResult);
+            fflush(stdout);
+        }
+        return S_OK;
+    }
+};
+
+static void initializeToastController() {
+    if (g_toastEnvironment || g_toastEnvironmentRequested || !g_toastWindow) return;
+    HMODULE loader = LoadLibraryW(L"WebView2Loader.dll");
+    if (!loader) {
+        printf("[notification] WebView2Loader.dll missing; toast cannot be rendered\n");
+        fflush(stdout);
+        return;
+    }
+    using CreateEnvironment = HRESULT (STDAPICALLTYPE*)(
+        PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+    auto create = reinterpret_cast<CreateEnvironment>(
+        GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions"));
+    if (!create) {
+        printf("[notification] WebView2 environment API missing\n");
+        fflush(stdout);
+        return;
+    }
+    g_toastEnvironmentRequested = true;
+    ToastEnvironmentHandler* handler = new ToastEnvironmentHandler();
+    const std::wstring userData = getExeDirW() + L"\\webview_toasts";
+    HRESULT result = create(nullptr, userData.c_str(), nullptr, handler);
+    handler->Release();
+    if (FAILED(result)) {
+        g_toastEnvironmentRequested = false;
+        printf("[notification] WebView2 environment request failed: 0x%08lx\n", result);
+        fflush(stdout);
+    }
+}
+
+static LRESULT CALLBACK toastWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_TIMER && wParam == TOAST_ANIMATION_TIMER) {
+        if (!g_toastFallbackDismissStarted && g_toastWebView && g_toastPageReady) {
+            g_toastFallbackDismissStarted = true;
+            g_toastWebView->ExecuteScript(L"window.hideNotice()", nullptr);
+            SetTimer(window, TOAST_ANIMATION_TIMER, toastHideFallbackMs(), nullptr);
+            return 0;
+        }
+        hideToastWindowNow(window);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void showNextDesktopNotification(HWND window) {
+    if (!g_desktopNotificationsEnabled.load() || g_appLocked.load()) {
+        g_pendingNotificationCount = 0;
+        KillTimer(window, DESKTOP_NOTIFICATION_TIMER);
+        return;
+    }
+    if (g_pendingNotificationCount <= 0) return;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG elapsed = now - g_lastNotificationTick;
+    if (g_lastNotificationTick && elapsed < DESKTOP_NOTIFICATION_COOLDOWN_MS) {
+        SetTimer(window, DESKTOP_NOTIFICATION_TIMER,
+                 static_cast<UINT>(DESKTOP_NOTIFICATION_COOLDOWN_MS - elapsed), nullptr);
+        return;
+    }
+
+    std::string body = g_pendingNotificationBody;
+    if (g_pendingNotificationCount > 1) {
+        body = "收到 " + std::to_string(g_pendingNotificationCount) + " 条新消息 · " + body;
+    }
+    showDesktopToast(g_pendingNotificationTitle, body);
+    g_lastNotificationTick = now;
+    g_pendingNotificationCount = 0;
+}
+
+static void queueDesktopNotification(const std::string& title, const std::string& body) {
+    if (!g_desktopNotificationsEnabled.load() || g_appLocked.load() || !g_hwnd) return;
+    auto* notice = new NativeNotification{title, body};
+    if (!PostMessageW(g_hwnd, WM_APP_NATIVE_NOTIFICATION, 0,
+                      reinterpret_cast<LPARAM>(notice))) {
+        delete notice;
+    }
+}
+
+// ---------- 群组状态 ----------
+struct Group {
+    std::string groupId;
+    std::string name;
+    std::string owner;              // 创建者 ip（本机则是 localIps[0]）
+    bool isOwner = false;
+    int epoch = 1;
+    std::vector<std::string> members; // ip 列表
+};
+static std::mutex g_groupMutex;
+static std::mutex g_groupPersistMutex;
+static std::unordered_map<std::string, Group> g_groups;
+static std::wstring getExeDirW();
+static bool persistGroups();
+static bool loadGroups();
+static bool persistNotificationPreference(bool enabled);
+static bool loadNotificationPreference();
+
+struct PendingInvite {
+    std::string inviteId;
+    std::string groupId;
+    std::string name;
+    std::string inviter;
+};
+static std::unordered_map<std::string, PendingInvite> g_pendingInvites;
+static std::unordered_map<std::string, std::string> g_inviteToGroup; // inviteId -> groupId
+
+static constexpr uint64_t AUTO_ACCEPT_FILE_BYTES = 20ull * 1024 * 1024;
+static constexpr uint64_t MAX_TRANSFER_BYTES = 1024ull * 1024 * 1024;
+static constexpr size_t FILE_CHUNK_BYTES = 32 * 1024;
+static constexpr size_t MAX_ACTIVE_TRANSFERS = 8;
+static constexpr ULONGLONG FILE_OFFER_TIMEOUT_MS = 60 * 1000;
+static constexpr ULONGLONG FILE_OFFER_RETENTION_MS = 30 * 60 * 1000;
+
+struct IncomingFileTransfer {
+    std::string fileId;
+    std::string groupId;
+    std::wstring name;
+    uint64_t size = 0;
+    size_t chunkCount = 0;
+    size_t chunksReceived = 0;
+    ULONGLONG lastActivity = 0;
+    std::vector<bool> received;
+    std::filesystem::path temporaryPath;
+    std::filesystem::path finalPath;
+    std::fstream stream;
+};
+struct IncomingFileOffer {
+    std::string fileId;
+    std::string groupId;
+    std::string fileName;
+    uint64_t size = 0;
+    bool accepted = false;
+    ULONGLONG expiresAt = 0;
+};
+struct OutgoingFileOffer {
+    std::string fileId;
+    std::string chatType;
+    std::string chatId;
+    std::string fileName;
+    uint64_t size = 0;
+    std::vector<std::string> targets;
+    std::unordered_set<std::string> accepted;
+    std::unordered_set<std::string> responded;
+    bool ready = false;
+    ULONGLONG expiresAt = 0;
+};
+static std::mutex g_fileTransferMutex;
+static std::unordered_map<std::string, std::shared_ptr<IncomingFileTransfer>> g_incomingTransfers;
+static std::unordered_map<std::string, IncomingFileOffer> g_incomingFileOffers;
+static std::unordered_map<std::string, OutgoingFileOffer> g_outgoingFileOffers;
+static std::unordered_set<std::string> g_failedOutgoingTransfers;
+
+// ---------- 网络基础 ----------
+static bool recvAll(SOCKET s, void* buf, int len) {
+    char* p = static_cast<char*>(buf);
+    int got = 0;
+    while (got < len) {
+        int n = recv(s, p + got, len - got, 0);
+        if (n <= 0) return false;
+        got += n;
+    }
+    return true;
+}
+static bool sendAll(SOCKET s, const void* buf, int len) {
+    const char* p = static_cast<const char*>(buf);
+    int sent = 0;
+    while (sent < len) {
+        int n = send(s, p + sent, len - sent, 0);
+        if (n <= 0) return false;
+        sent += n;
+    }
+    return true;
+}
+static bool sendFrame(SOCKET s, uint8_t type,
+                      const unsigned char* payload, size_t len) {
+    if (len > (1u << 20)) return false;
+    std::lock_guard<std::mutex> lk(g_sendMutex);
+    uint32_t netLen = htonl(static_cast<uint32_t>(len + 1));
+    if (!sendAll(s, &netLen, 4)) return false;
+    if (!sendAll(s, &type, 1)) return false;
+    if (len && !sendAll(s, payload, static_cast<int>(len))) return false;
+    return true;
+}
+static bool recvFrame(SOCKET s, uint8_t& type, std::vector<unsigned char>& payload) {
+    uint32_t netLen = 0;
+    if (!recvAll(s, &netLen, 4)) return false;
+    uint32_t len = ntohl(netLen);
+    if (len == 0 || len > (1u << 20)) return false;
+    if (!recvAll(s, &type, 1)) return false;
+    payload.resize(len - 1);
+    if (!payload.empty() && !recvAll(s, payload.data(), static_cast<int>(payload.size())))
+        return false;
+    return true;
+}
+
+static bool doHandshake(SOCKET s, bool isServer,
+                        crypto_ns::SessionKeys& outKeys) {
+    try {
+        auto kp = crypto_ns::generateKeyPair();
+        if (!sendAll(s, kp.publicKey.data(), crypto_ns::PUB_BYTES)) return false;
+        unsigned char peerPub[crypto_ns::PUB_BYTES];
+        if (!recvAll(s, peerPub, crypto_ns::PUB_BYTES)) return false;
+        outKeys = crypto_ns::deriveSessionKeys(kp, peerPub, isServer);
+        return true;
+    } catch (const std::exception& e) {
+        printf("[crypto] handshake failed: %s\n", e.what());
+        fflush(stdout);
+        return false;
+    }
+}
+
+// ---------- JSON 工具 ----------
+static std::string jsonEscape(const std::string& s) {
+    std::string out; out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); out += b; }
+                else out.push_back((char)c);
+        }
+    }
+    return out;
+}
+static std::string getStr(const std::string& json, const char* key) {
+    auto p = json.find(std::string("\"") + key + "\"");
+    if (p == std::string::npos) return {};
+    p += std::strlen(key) + 2;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' ||
+                               json[p] == '\r' || json[p] == '\n')) ++p;
+    if (p >= json.size() || json[p++] != ':') return {};
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' ||
+                               json[p] == '\r' || json[p] == '\n')) ++p;
+    if (p >= json.size() || json[p++] != '"') return {};
+
+    std::string value;
+    while (p < json.size()) {
+        unsigned char c = static_cast<unsigned char>(json[p++]);
+        if (c == '"') return value;
+        if (c != '\\') {
+            value.push_back(static_cast<char>(c));
+            continue;
+        }
+        if (p >= json.size()) return {};
+        switch (json[p++]) {
+            case '"': value.push_back('"'); break;
+            case '\\': value.push_back('\\'); break;
+            case '/': value.push_back('/'); break;
+            case 'b': value.push_back('\b'); break;
+            case 'f': value.push_back('\f'); break;
+            case 'n': value.push_back('\n'); break;
+            case 'r': value.push_back('\r'); break;
+            case 't': value.push_back('\t'); break;
+            case 'u': {
+                auto readCodeUnit = [&json, &p](uint32_t& codeUnit) {
+                    if (p + 4 > json.size()) return false;
+                    codeUnit = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const char hex = json[p++];
+                        codeUnit <<= 4;
+                        if (hex >= '0' && hex <= '9') codeUnit |= hex - '0';
+                        else if (hex >= 'a' && hex <= 'f') codeUnit |= hex - 'a' + 10;
+                        else if (hex >= 'A' && hex <= 'F') codeUnit |= hex - 'A' + 10;
+                        else return false;
+                    }
+                    return true;
+                };
+                uint32_t codePoint = 0;
+                if (!readCodeUnit(codePoint)) return {};
+                if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+                    if (p + 2 <= json.size() && json[p] == '\\' && json[p + 1] == 'u') {
+                        p += 2;
+                        uint32_t low = 0;
+                        if (!readCodeUnit(low) || low < 0xdc00 || low > 0xdfff) return {};
+                        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+                    } else {
+                        return {};
+                    }
+                } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+                    return {};
+                }
+                if (codePoint <= 0x7f) value.push_back(static_cast<char>(codePoint));
+                else if (codePoint <= 0x7ff) {
+                    value.push_back(static_cast<char>(0xc0 | (codePoint >> 6)));
+                    value.push_back(static_cast<char>(0x80 | (codePoint & 0x3f)));
+                } else if (codePoint <= 0xffff) {
+                    value.push_back(static_cast<char>(0xe0 | (codePoint >> 12)));
+                    value.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3f)));
+                    value.push_back(static_cast<char>(0x80 | (codePoint & 0x3f)));
+                } else {
+                    value.push_back(static_cast<char>(0xf0 | (codePoint >> 18)));
+                    value.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3f)));
+                    value.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3f)));
+                    value.push_back(static_cast<char>(0x80 | (codePoint & 0x3f)));
+                }
+                break;
+            }
+            default: return {};
+        }
+    }
+    return {};
+}
+static bool getBool(const std::string& json, const char* key) {
+    std::string pat = std::string("\"") + key + "\":";
+    auto p = json.find(pat);
+    if (p == std::string::npos) return false;
+    p += pat.size();
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t')) ++p;
+    return json.compare(p, 4, "true") == 0;
+}
+static bool hasKey(const std::string& json, const char* key) {
+    return json.find(std::string("\"") + key + "\"") != std::string::npos;
+}
+
+static std::string peerMessageKey(const std::string& peerIp, const std::string& messageId) {
+    return "peer:" + peerIp + ":" + messageId;
+}
+
+static std::string groupMessageKey(const std::string& groupId, const std::string& fromIp,
+                                  const std::string& messageId) {
+    return "group:" + groupId + ":" + fromIp + ":" + messageId;
+}
+
+static void rememberRetractableMessage(const std::string& key) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_retractableMessagesMutex);
+    for (auto it = g_retractableMessages.begin(); it != g_retractableMessages.end();) {
+        if (now - it->second > std::chrono::minutes(1)) it = g_retractableMessages.erase(it);
+        else ++it;
+    }
+    g_retractableMessages[key] = now;
+}
+
+static bool consumeRetractableMessage(const std::string& key) {
+    std::lock_guard<std::mutex> lock(g_retractableMessagesMutex);
+    const auto it = g_retractableMessages.find(key);
+    if (it == g_retractableMessages.end()) return false;
+    const bool withinWindow =
+        std::chrono::steady_clock::now() - it->second <= std::chrono::minutes(1);
+    g_retractableMessages.erase(it);
+    return withinWindow;
+}
+
+static bool retractableMessageExists(const std::string& key) {
+    std::lock_guard<std::mutex> lock(g_retractableMessagesMutex);
+    const auto it = g_retractableMessages.find(key);
+    return it != g_retractableMessages.end() &&
+        std::chrono::steady_clock::now() - it->second <= std::chrono::minutes(1);
+}
+
+// ---------- 本机 IP ----------
+static std::vector<std::string> getLocalIps() {
+    std::vector<std::string> ips;
+    ULONG bufferSize = 15 * 1024;
+    std::vector<unsigned char> buffer(bufferSize);
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                        GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG result = GetAdaptersAddresses(
+        AF_INET, flags, nullptr,
+        reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()), &bufferSize);
+    if (result == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(bufferSize);
+        result = GetAdaptersAddresses(
+            AF_INET, flags, nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()), &bufferSize);
+    }
+
+    if (result != NO_ERROR) {
+        if (result != ERROR_NO_DATA) {
+            printf("[net] GetAdaptersAddresses failed: %lu\n", result);
+            fflush(stdout);
+        }
+        return ips;
+    }
+
+    for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp ||
+            adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* address = adapter->FirstUnicastAddress;
+             address; address = address->Next) {
+            if (!address->Address.lpSockaddr ||
+                address->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto* ipv4 = reinterpret_cast<sockaddr_in*>(address->Address.lpSockaddr);
+            char ip[INET_ADDRSTRLEN];
+            if (!inet_ntop(AF_INET, &ipv4->sin_addr, ip, sizeof(ip))) continue;
+            std::string value(ip);
+            if (value == "127.0.0.1" || value == "0.0.0.0" ||
+                std::find(ips.begin(), ips.end(), value) != ips.end()) continue;
+            ips.push_back(std::move(value));
+        }
+    }
+    return ips;
+}
+
+// ---------- UI 推送 ----------
+static std::string buildStateJson() {
+    auto devices = discovery_ns::get_devices();
+    auto ips = getLocalIps();
+    std::unordered_set<std::string> connectedIps;
+    {
+        std::lock_guard<std::mutex> lk(g_peersMutex);
+        for (const auto& entry : g_sessions) {
+            if (entry.second) connectedIps.insert(entry.second->ip);
+        }
+    }
+    std::string displayName;
+    {
+        std::lock_guard<std::mutex> lk(g_uiMutex);
+        displayName = g_displayName;
+    }
+
+    std::string ipsJson;
+    for (size_t i = 0; i < ips.size(); ++i) {
+        if (i) ipsJson += ",";
+        ipsJson += "\"" + jsonEscape(ips[i]) + "\"";
+    }
+    std::string onlineJson;
+    bool firstOnline = true;
+    for (const auto& d : devices) {
+        if (connectedIps.find(d.ip) == connectedIps.end()) continue;
+        if (!firstOnline) onlineJson += ",";
+        firstOnline = false;
+        onlineJson += "{\"ip\":\"" + jsonEscape(d.ip) +
+                      "\",\"name\":\"" + jsonEscape(d.name) +
+                      "\",\"port\":" + std::to_string(d.port) +
+                      ",\"id\":\"" + jsonEscape(d.id) + "\"}";
+    }
+    std::string groupsJson;
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        bool first = true;
+        for (auto& kv : g_groups) {
+            const auto& g = kv.second;
+            if (!first) groupsJson += ","; first = false;
+            groupsJson += "{\"groupId\":\"" + jsonEscape(g.groupId) +
+                          "\",\"name\":\"" + jsonEscape(g.name) +
+                          "\",\"owner\":\"" + jsonEscape(g.owner) +
+                          "\",\"isOwner\":" + (g.isOwner ? "true" : "false") +
+                          ",\"epoch\":" + std::to_string(g.epoch) +
+                          ",\"memberCount\":" + std::to_string(g.members.size()) +
+                          ",\"members\":[";
+            for (size_t i = 0; i < g.members.size(); ++i) {
+                if (i) groupsJson += ",";
+                groupsJson += "\"" + jsonEscape(g.members[i]) + "\"";
+            }
+            groupsJson += "]}";
+        }
+    }
+    std::string invitesJson;
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        bool first = true;
+        for (auto& kv : g_pendingInvites) {
+            const auto& iv = kv.second;
+            if (!first) invitesJson += ","; first = false;
+            invitesJson += "{\"inviteId\":\"" + jsonEscape(iv.inviteId) +
+                           "\",\"groupId\":\"" + jsonEscape(iv.groupId) +
+                           "\",\"name\":\"" + jsonEscape(iv.name) +
+                           "\",\"inviter\":\"" + jsonEscape(iv.inviter) + "\"}";
+        }
+    }
+
+    std::string state;
+    state += "{\"type\":\"state\"";
+    state += ",\"localIps\":[" + ipsJson + "]";
+    state += ",\"displayName\":\"" + jsonEscape(displayName) + "\"";
+    state += ",\"online\":[" + onlineJson + "]";
+    state += ",\"groups\":[" + groupsJson + "]";
+    state += ",\"pendingInvites\":[" + invitesJson + "]}";
+    return state;
+}
+
+static void pushStateToJs(bool force = false) {
+    std::string state = buildStateJson();
+    {
+        std::lock_guard<std::mutex> lk(g_statePushMutex);
+        if (!force && state == g_lastStateJson) {
+            printf("[state] unchanged, skip\n");
+            fflush(stdout);
+            return;
+        }
+        g_lastStateJson = state;
+    }
+    printf("[state] sending: %s\n", state.c_str());
+    fflush(stdout);
+    g_bridge.sendToJs(state);
+}
+
+static void pushPrivateMessage(const std::string& from, const std::string& text,
+                               const std::string& messageId) {
+    g_bridge.sendToJs("{\"type\":\"privateMessage\",\"from\":\"" + jsonEscape(from) +
+                      "\",\"text\":\"" + jsonEscape(text) +
+                      "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}");
+}
+static void pushGroupMessage(const std::string& groupId, const std::string& from,
+                             const std::string& text, const std::string& messageId, bool me) {
+    g_bridge.sendToJs("{\"type\":\"groupMessage\",\"groupId\":\"" + jsonEscape(groupId) +
+                      "\",\"from\":\"" + jsonEscape(from) +
+                      "\",\"text\":\"" + jsonEscape(text) +
+                      "\",\"messageId\":\"" + jsonEscape(messageId) +
+                      "\",\"me\":" + (me ? "true" : "false") + "}");
+}
+
+static void pushMessageRetracted(const std::string& chatType, const std::string& chatId,
+                                 const std::string& messageId) {
+    g_bridge.sendToJs("{\"type\":\"messageRetracted\",\"chatType\":\"" +
+                      jsonEscape(chatType) + "\",\"chatId\":\"" + jsonEscape(chatId) +
+                      "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}");
+}
+
+static std::string peerNotificationName(const std::string& ip) {
+    for (const auto& device : discovery_ns::get_devices()) {
+        if (device.ip == ip && !device.name.empty()) return device.name;
+    }
+    return ip;
+}
+
+// ---------- 发送到指定 ip ----------
+static bool sendEncryptedToIp(const std::string& ip, uint8_t type,
+                              const std::string& plain) {
+    std::shared_ptr<PeerSession> target;
+    {
+        std::lock_guard<std::mutex> lk(g_peersMutex);
+        for (auto& kv : g_sessions) {
+            if (kv.second && kv.second->ip == ip) { target = kv.second; break; }
+        }
+    }
+    if (!target) return false;
+    auto cipher = crypto_ns::encryptString(target->txKey, plain);
+    return sendFrame(target->sock, type, cipher.data(), cipher.size());
+}
+
+// ---------- 广播群消息给所有成员（除自己） ----------
+static void broadcastGroupMessage(const Group& g, const std::string& text,
+                                  const std::string& fromIp, const std::string& messageId) {
+    std::string payload = "{\"groupId\":\"" + jsonEscape(g.groupId) +
+                          "\",\"name\":\"" + jsonEscape(g.name) +
+                          "\",\"from\":\"" + jsonEscape(fromIp) +
+                          "\",\"messageId\":\"" + jsonEscape(messageId) +
+                          "\",\"text\":\"" + jsonEscape(text) + "\"}";
+    auto localIps = getLocalIps();
+    for (const auto& ip : g.members) {
+        bool isSelf = false;
+        for (auto& lip : localIps) if (lip == ip) { isSelf = true; break; }
+        if (isSelf) continue;
+        sendEncryptedToIp(ip, 0x22, payload);
+    }
+}
+
+static void broadcastGroupRetraction(const Group& group, const std::string& fromIp,
+                                     const std::string& messageId) {
+    const std::string payload = "{\"groupId\":\"" + jsonEscape(group.groupId) +
+        "\",\"from\":\"" + jsonEscape(fromIp) +
+        "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}";
+    const auto localIps = getLocalIps();
+    for (const auto& memberIp : group.members) {
+        if (std::find(localIps.begin(), localIps.end(), memberIp) != localIps.end()) continue;
+        sendEncryptedToIp(memberIp, 0x24, payload);
+    }
+}
+
+static std::string joinMembers(const std::vector<std::string>& members) {
+    std::string result;
+    for (const auto& member : members) {
+        if (!result.empty()) result += ",";
+        result += member;
+    }
+    return result;
+}
+
+static std::vector<std::string> splitMembers(const std::string& membersCsv) {
+    std::vector<std::string> result;
+    size_t start = 0;
+    while (start < membersCsv.size()) {
+        const size_t comma = membersCsv.find(',', start);
+        std::string member = membersCsv.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!member.empty() &&
+            std::find(result.begin(), result.end(), member) == result.end()) {
+            result.push_back(std::move(member));
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return result;
+}
+
+static bool isLocalIp(const std::string& ip) {
+    const auto ips = getLocalIps();
+    return std::find(ips.begin(), ips.end(), ip) != ips.end();
+}
+
+static std::string groupUpdatePayload(const Group& group, const std::string& action) {
+    return "{\"action\":\"" + jsonEscape(action) +
+           "\",\"groupId\":\"" + jsonEscape(group.groupId) +
+           "\",\"name\":\"" + jsonEscape(group.name) +
+           "\",\"owner\":\"" + jsonEscape(group.owner) +
+           "\",\"epoch\":\"" + std::to_string(group.epoch) +
+           "\",\"members\":\"" + jsonEscape(joinMembers(group.members)) + "\"}";
+}
+
+static void broadcastGroupUpdate(const Group& group) {
+    const std::string payload = groupUpdatePayload(group, "sync");
+    for (const auto& member : group.members) {
+        if (isLocalIp(member)) continue;
+        sendEncryptedToIp(member, 0x23, payload);
+    }
+}
+
+static std::string sanitizeGroupName(const std::string& name) {
+    std::string result;
+    result.reserve(std::min<size_t>(name.size(), 256));
+    for (unsigned char ch : name) {
+        if (ch < 0x20 || ch == 0x7f) continue;
+        if (result.size() + 1 > 256) break;
+        result.push_back(static_cast<char>(ch));
+    }
+    return result;
+}
+
+static bool parseUnsigned(const std::string& text, uint64_t& value) {
+    if (text.empty()) return false;
+    for (unsigned char ch : text) if (!std::isdigit(ch)) return false;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    value = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+static int decodeBase64Char(char ch) {
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+    return -1;
+}
+
+static bool decodeBase64(const std::string& text, std::vector<unsigned char>& output) {
+    if (text.size() % 4 != 0) return false;
+    output.clear();
+    output.reserve((text.size() / 4) * 3);
+    for (size_t i = 0; i < text.size(); i += 4) {
+        const bool last = i + 4 == text.size();
+        const int a = decodeBase64Char(text[i]);
+        const int b = decodeBase64Char(text[i + 1]);
+        const bool padC = text[i + 2] == '=';
+        const bool padD = text[i + 3] == '=';
+        const int c = padC ? 0 : decodeBase64Char(text[i + 2]);
+        const int d = padD ? 0 : decodeBase64Char(text[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0 ||
+            (padC && (!padD || !last)) || (padD && !last)) return false;
+        const uint32_t bits = (static_cast<uint32_t>(a) << 18) |
+                              (static_cast<uint32_t>(b) << 12) |
+                              (static_cast<uint32_t>(c) << 6) |
+                              static_cast<uint32_t>(d);
+        output.push_back(static_cast<unsigned char>((bits >> 16) & 0xff));
+        if (!padC) output.push_back(static_cast<unsigned char>((bits >> 8) & 0xff));
+        if (!padD) output.push_back(static_cast<unsigned char>(bits & 0xff));
+    }
+    return true;
+}
+
+static bool isSafeFileId(const std::string& fileId) {
+    if (fileId.empty() || fileId.size() > 64) return false;
+    return std::all_of(fileId.begin(), fileId.end(), [](unsigned char ch) {
+        return std::isalnum(ch) || ch == '-' || ch == '_';
+    });
+}
+
+static std::string incomingFileOfferKey(
+    const std::string& ip, const std::string& groupId, const std::string& fileId) {
+    return ip + "|" + groupId + "|" + fileId;
+}
+
+static std::string outgoingFileOfferKey(
+    const std::string& chatType, const std::string& chatId, const std::string& fileId) {
+    return chatType + "|" + chatId + "|" + fileId;
+}
+
+static std::string fileOfferResponsePayload(
+    const std::string& fileId, const std::string& groupId, bool accepted) {
+    return "{\"fileId\":\"" + jsonEscape(fileId) +
+        "\",\"groupId\":\"" + jsonEscape(groupId) +
+        "\",\"accepted\":" + (accepted ? "true}" : "false}");
+}
+
+static void notifyFileOfferReady(const std::string& fileId, size_t acceptedCount) {
+    g_bridge.sendToJs("{\"type\":\"fileOfferReady\",\"fileId\":\"" +
+        jsonEscape(fileId) + "\",\"acceptedCount\":" +
+        std::to_string(acceptedCount) + "}");
+}
+
+static void recordOutgoingFileOfferResponse(
+    const std::string& key, const std::string& from, bool accepted) {
+    std::string fileId;
+    size_t acceptedCount = 0;
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        auto it = g_outgoingFileOffers.find(key);
+        if (it == g_outgoingFileOffers.end() || it->second.ready ||
+            std::find(it->second.targets.begin(), it->second.targets.end(), from) ==
+                it->second.targets.end()) return;
+        const bool firstResponse = it->second.responded.insert(from).second;
+        if (firstResponse && accepted) it->second.accepted.insert(from);
+        if (it->second.responded.size() == it->second.targets.size()) {
+            it->second.ready = true;
+            it->second.expiresAt = GetTickCount64() + FILE_OFFER_RETENTION_MS;
+        }
+        ready = it->second.ready;
+        fileId = it->second.fileId;
+        acceptedCount = it->second.accepted.size();
+    }
+    if (ready) notifyFileOfferReady(fileId, acceptedCount);
+}
+
+static void expireFileOffers(ULONGLONG now) {
+    std::vector<std::pair<std::string, size_t>> readyOffers;
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        for (auto it = g_incomingFileOffers.begin(); it != g_incomingFileOffers.end();) {
+            if (now >= it->second.expiresAt) it = g_incomingFileOffers.erase(it);
+            else ++it;
+        }
+        for (auto it = g_outgoingFileOffers.begin(); it != g_outgoingFileOffers.end();) {
+            OutgoingFileOffer& offer = it->second;
+            if (!offer.ready && now >= offer.expiresAt) {
+                offer.ready = true;
+                offer.expiresAt = now + FILE_OFFER_RETENTION_MS;
+                readyOffers.emplace_back(offer.fileId, offer.accepted.size());
+                ++it;
+            } else if (offer.ready && now >= offer.expiresAt) {
+                it = g_outgoingFileOffers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& offer : readyOffers) notifyFileOfferReady(offer.first, offer.second);
+}
+
+static std::filesystem::path downloadDirectory() {
+    wchar_t profile[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    if (!length || length >= MAX_PATH) return {};
+    return std::filesystem::path(profile) / L"Downloads" / L"LANChat";
+}
+
+static std::wstring safeFileName(const std::string& utf8Name) {
+    if (utf8Name.empty()) return L"file";
+    const int wideLength = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8Name.data(),
+        static_cast<int>(utf8Name.size()), nullptr, 0);
+    if (wideLength <= 0) return L"file";
+    std::wstring name(static_cast<size_t>(wideLength), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8Name.data(),
+                        static_cast<int>(utf8Name.size()), &name[0], wideLength);
+    for (wchar_t& ch : name) {
+        if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' ||
+            ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
+            ch = L'_';
+        }
+    }
+    while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
+    if (name.empty()) name = L"file";
+    if (name.size() > 120) {
+        const std::filesystem::path original(name);
+        const std::wstring extension = original.extension().wstring();
+        const size_t maxStem = extension.size() < 40 ? 120 - extension.size() : 80;
+        name = original.stem().wstring().substr(0, maxStem) + extension;
+    }
+    const std::wstring stem = std::filesystem::path(name).stem().wstring();
+    const std::wstring upperStem = [&stem] {
+        std::wstring upper = stem;
+        std::transform(upper.begin(), upper.end(), upper.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towupper(ch));
+        });
+        return upper;
+    }();
+    if (upperStem == L"CON" || upperStem == L"PRN" || upperStem == L"AUX" ||
+        upperStem == L"NUL" || upperStem == L"COM1" || upperStem == L"COM2" ||
+        upperStem == L"COM3" || upperStem == L"COM4" || upperStem == L"COM5" ||
+        upperStem == L"COM6" || upperStem == L"COM7" || upperStem == L"COM8" ||
+        upperStem == L"COM9" || upperStem == L"LPT1" || upperStem == L"LPT2" ||
+        upperStem == L"LPT3" || upperStem == L"LPT4" || upperStem == L"LPT5" ||
+        upperStem == L"LPT6" || upperStem == L"LPT7" || upperStem == L"LPT8" ||
+        upperStem == L"LPT9") name.insert(name.begin(), L'_');
+    return name;
+}
+
+static std::string wideToUtf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+                                         static_cast<int>(value.size()), nullptr, 0,
+                                         nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string result(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                        &result[0], size, nullptr, nullptr);
+    return result;
+}
+
+static std::filesystem::path uniqueDownloadPath(
+    const std::filesystem::path& directory, const std::wstring& fileName) {
+    const std::filesystem::path desired = directory / fileName;
+    std::error_code error;
+    if (!std::filesystem::exists(desired, error)) return desired;
+    const std::filesystem::path stem = desired.stem();
+    const std::filesystem::path extension = desired.extension();
+    for (unsigned int index = 1; index < 10000; ++index) {
+        const auto candidate = directory /
+            (stem.wstring() + L" (" + std::to_wstring(index) + L")" + extension.wstring());
+        error.clear();
+        if (!std::filesystem::exists(candidate, error)) return candidate;
+    }
+    return {};
+}
+
+static void pushFileReceiveFailed(const std::string& name) {
+    g_bridge.sendToJs("{\"type\":\"fileReceiveFailed\",\"name\":\"" +
+                      jsonEscape(name) + "\"}");
+}
+
+static void handleIncomingFileOffer(const std::shared_ptr<PeerSession>& session,
+                                    const std::string& plain) {
+    const std::string fileId = getStr(plain, "fileId");
+    const std::string groupId = getStr(plain, "groupId");
+    const std::string fileName = getStr(plain, "fileName");
+    uint64_t fileSize = 0;
+    if (!isSafeFileId(fileId) || fileName.empty() || fileName.size() > 1024 ||
+        !parseUnsigned(getStr(plain, "fileSize"), fileSize) ||
+        fileSize > MAX_TRANSFER_BYTES) {
+        sendEncryptedToIp(session->ip, 0x32,
+                          fileOfferResponsePayload(fileId, groupId, false));
+        return;
+    }
+    if (!groupId.empty()) {
+        bool authorized = false;
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto group = g_groups.find(groupId);
+            if (group != g_groups.end()) {
+                authorized = std::find(group->second.members.begin(),
+                                       group->second.members.end(),
+                                       session->ip) != group->second.members.end();
+            }
+        }
+        if (!authorized) {
+            sendEncryptedToIp(session->ip, 0x32,
+                              fileOfferResponsePayload(fileId, groupId, false));
+            return;
+        }
+    }
+
+    const std::string offerKey = incomingFileOfferKey(session->ip, groupId, fileId);
+    const ULONGLONG now = GetTickCount64();
+    bool accepted = fileSize <= AUTO_ACCEPT_FILE_BYTES;
+    bool alreadyPending = false;
+    bool metadataMismatch = false;
+    bool atCapacity = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        for (auto it = g_incomingFileOffers.begin(); it != g_incomingFileOffers.end();) {
+            if (now >= it->second.expiresAt) it = g_incomingFileOffers.erase(it);
+            else ++it;
+        }
+        auto existing = g_incomingFileOffers.find(offerKey);
+        if (existing != g_incomingFileOffers.end()) {
+            metadataMismatch = existing->second.fileName != fileName ||
+                               existing->second.size != fileSize;
+            if (!metadataMismatch) {
+                accepted = existing->second.accepted;
+                alreadyPending = !accepted;
+            }
+        } else if (g_incomingFileOffers.size() >= MAX_ACTIVE_TRANSFERS) {
+            atCapacity = true;
+        } else {
+            IncomingFileOffer offer;
+            offer.fileId = fileId;
+            offer.groupId = groupId;
+            offer.fileName = fileName;
+            offer.size = fileSize;
+            offer.accepted = accepted;
+            offer.expiresAt = now + (accepted ? FILE_OFFER_RETENTION_MS : FILE_OFFER_TIMEOUT_MS);
+            g_incomingFileOffers.emplace(offerKey, std::move(offer));
+        }
+    }
+    if (metadataMismatch) {
+        sendEncryptedToIp(session->ip, 0x32,
+                          fileOfferResponsePayload(fileId, groupId, false));
+        return;
+    }
+    if (atCapacity) {
+        sendEncryptedToIp(session->ip, 0x32,
+                          fileOfferResponsePayload(fileId, groupId, false));
+        return;
+    }
+    if (alreadyPending) return;
+    if (accepted) {
+        if (!sendEncryptedToIp(session->ip, 0x32,
+                               fileOfferResponsePayload(fileId, groupId, true))) {
+            std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+            g_incomingFileOffers.erase(offerKey);
+        }
+        return;
+    }
+
+    g_bridge.sendToJs("{\"type\":\"fileOffer\",\"fileId\":\"" +
+        jsonEscape(fileId) + "\",\"groupId\":\"" + jsonEscape(groupId) +
+        "\",\"from\":\"" + jsonEscape(session->ip) +
+        "\",\"name\":\"" + jsonEscape(fileName) +
+        "\",\"size\":\"" + std::to_string(fileSize) + "\"}");
+}
+
+static void respondToIncomingFileOffer(const std::string& from,
+                                       const std::string& groupId,
+                                       const std::string& fileId,
+                                       bool accepted) {
+    const std::string offerKey = incomingFileOfferKey(from, groupId, fileId);
+    bool offerUnavailable = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        auto it = g_incomingFileOffers.find(offerKey);
+        if (it == g_incomingFileOffers.end() || it->second.accepted ||
+            GetTickCount64() >= it->second.expiresAt) {
+            offerUnavailable = true;
+        } else if (accepted) {
+            it->second.accepted = true;
+            it->second.expiresAt = GetTickCount64() + FILE_OFFER_RETENTION_MS;
+        } else {
+            g_incomingFileOffers.erase(it);
+        }
+    }
+    if (offerUnavailable) {
+        g_bridge.sendToJs("{\"type\":\"fileOfferResponseFailed\",\"fileId\":\"" +
+            jsonEscape(fileId) + "\"}");
+        return;
+    }
+    if (!sendEncryptedToIp(from, 0x32,
+                           fileOfferResponsePayload(fileId, groupId, accepted))) {
+        if (accepted) {
+            std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+            g_incomingFileOffers.erase(offerKey);
+        }
+        g_bridge.sendToJs("{\"type\":\"fileOfferResponseFailed\",\"fileId\":\"" +
+            jsonEscape(fileId) + "\"}");
+    }
+}
+
+static void handleIncomingFileOfferResponse(const std::shared_ptr<PeerSession>& session,
+                                            const std::string& plain) {
+    const std::string fileId = getStr(plain, "fileId");
+    const std::string groupId = getStr(plain, "groupId");
+    const std::string key = groupId.empty()
+        ? outgoingFileOfferKey("peer", session->ip, fileId)
+        : outgoingFileOfferKey("group", groupId, fileId);
+    recordOutgoingFileOfferResponse(key, session->ip, getBool(plain, "accepted"));
+}
+
+static void handleIncomingFileChunk(const std::shared_ptr<PeerSession>& session,
+                                    const std::string& plain) {
+    const std::string fileId = getStr(plain, "fileId");
+    const std::string groupId = getStr(plain, "groupId");
+    const std::string fileName = getStr(plain, "fileName");
+    const std::string data = getStr(plain, "data");
+    uint64_t fileSize = 0, chunkIndex = 0, chunkCount = 0;
+    if (!isSafeFileId(fileId) || fileName.empty() || fileName.size() > 1024 ||
+        !parseUnsigned(getStr(plain, "fileSize"), fileSize) ||
+        !parseUnsigned(getStr(plain, "chunkIndex"), chunkIndex) ||
+        !parseUnsigned(getStr(plain, "chunkCount"), chunkCount) ||
+        fileSize > MAX_TRANSFER_BYTES) {
+        printf("[file] rejected invalid transfer metadata from %s\n", session->ip.c_str());
+        fflush(stdout);
+        pushFileReceiveFailed(fileName);
+        return;
+    }
+    const uint64_t expectedCount = fileSize == 0 ? 1 :
+        (fileSize + FILE_CHUNK_BYTES - 1) / FILE_CHUNK_BYTES;
+    if (chunkCount != expectedCount || chunkIndex >= chunkCount ||
+        chunkCount > MAX_TRANSFER_BYTES / FILE_CHUNK_BYTES + 1) {
+        pushFileReceiveFailed(fileName);
+        return;
+    }
+    if (!groupId.empty()) {
+        bool authorized = false;
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto group = g_groups.find(groupId);
+            if (group != g_groups.end()) {
+                authorized = std::find(group->second.members.begin(),
+                                       group->second.members.end(),
+                                       session->ip) != group->second.members.end();
+            }
+        }
+        if (!authorized) {
+            printf("[file] rejected group transfer from non-member %s\n", session->ip.c_str());
+            fflush(stdout);
+            return;
+        }
+    }
+
+    const std::string offerKey = incomingFileOfferKey(session->ip, groupId, fileId);
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        auto offer = g_incomingFileOffers.find(offerKey);
+        if (offer == g_incomingFileOffers.end() || !offer->second.accepted ||
+            offer->second.fileName != fileName || offer->second.size != fileSize ||
+            GetTickCount64() >= offer->second.expiresAt) {
+            pushFileReceiveFailed(fileName);
+            return;
+        }
+        offer->second.expiresAt = GetTickCount64() + FILE_OFFER_RETENTION_MS;
+    }
+
+    std::vector<unsigned char> decoded;
+    const size_t offset = static_cast<size_t>(chunkIndex) * FILE_CHUNK_BYTES;
+    const size_t expectedBytes = fileSize == 0 ? 0 :
+        static_cast<size_t>(std::min<uint64_t>(FILE_CHUNK_BYTES, fileSize - offset));
+    if (!decodeBase64(data, decoded) || decoded.size() != expectedBytes) {
+        pushFileReceiveFailed(fileName);
+        return;
+    }
+
+    const std::string transferKey = session->ip + "|" + groupId + "|" + fileId;
+    bool complete = false;
+    bool failed = false;
+    std::shared_ptr<IncomingFileTransfer> transfer;
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        const ULONGLONG now = GetTickCount64();
+        for (auto it = g_incomingTransfers.begin(); it != g_incomingTransfers.end();) {
+            if (now - it->second->lastActivity > 5 * 60 * 1000) {
+                it->second->stream.close();
+                std::error_code ignored;
+                std::filesystem::remove(it->second->temporaryPath, ignored);
+                it = g_incomingTransfers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        auto it = g_incomingTransfers.find(transferKey);
+        if (it == g_incomingTransfers.end()) {
+            if (g_incomingTransfers.size() >= MAX_ACTIVE_TRANSFERS) {
+                failed = true;
+            } else {
+                const std::filesystem::path directory = downloadDirectory();
+                std::error_code error;
+                std::filesystem::create_directories(directory, error);
+                if (directory.empty() || error) {
+                    failed = true;
+                } else {
+                    transfer = std::make_shared<IncomingFileTransfer>();
+                    transfer->fileId = fileId;
+                    transfer->groupId = groupId;
+                    transfer->name = safeFileName(fileName);
+                    transfer->size = fileSize;
+                    transfer->chunkCount = static_cast<size_t>(chunkCount);
+                    transfer->lastActivity = now;
+                    transfer->received.resize(transfer->chunkCount, false);
+                    const size_t suffix = std::hash<std::string>{}(transferKey);
+                    transfer->temporaryPath = directory /
+                        (L".lanchat-" + std::wstring(fileId.begin(), fileId.end()) +
+                         L"-" + std::to_wstring(suffix) + L".part");
+                    transfer->finalPath = uniqueDownloadPath(directory, transfer->name);
+                    if (transfer->finalPath.empty()) {
+                        failed = true;
+                    } else {
+                        transfer->stream.open(transfer->temporaryPath,
+                            std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+                        if (!transfer->stream) {
+                            failed = true;
+                        } else {
+                            g_incomingTransfers.emplace(transferKey, transfer);
+                        }
+                    }
+                }
+            }
+        } else {
+            transfer = it->second;
+            if (transfer->size != fileSize || transfer->chunkCount != chunkCount ||
+                transfer->groupId != groupId || transfer->name != safeFileName(fileName))
+                failed = true;
+            transfer->lastActivity = now;
+        }
+
+        if (!failed && transfer) {
+            if (!decoded.empty()) {
+                transfer->stream.clear();
+                transfer->stream.seekp(static_cast<std::streamoff>(offset));
+                transfer->stream.write(reinterpret_cast<const char*>(decoded.data()),
+                                       static_cast<std::streamsize>(decoded.size()));
+                if (!transfer->stream) failed = true;
+            }
+            if (!failed && !transfer->received[static_cast<size_t>(chunkIndex)]) {
+                transfer->received[static_cast<size_t>(chunkIndex)] = true;
+                ++transfer->chunksReceived;
+            }
+            if (!failed && transfer->chunksReceived == transfer->chunkCount) {
+                transfer->stream.flush();
+                if (!transfer->stream) {
+                    failed = true;
+                } else {
+                    transfer->stream.close();
+                    std::error_code error;
+                    std::filesystem::rename(transfer->temporaryPath, transfer->finalPath, error);
+                    if (error) failed = true;
+                    else complete = true;
+                }
+            }
+        }
+
+        if (failed || complete) {
+            auto it = g_incomingTransfers.find(transferKey);
+            if (it != g_incomingTransfers.end()) g_incomingTransfers.erase(it);
+            g_incomingFileOffers.erase(offerKey);
+            if (failed && transfer) {
+                transfer->stream.close();
+                std::error_code ignored;
+                std::filesystem::remove(transfer->temporaryPath, ignored);
+            }
+        }
+    }
+
+    if (failed) {
+        printf("[file] receive failed for %s from %s\n", fileName.c_str(), session->ip.c_str());
+        fflush(stdout);
+        pushFileReceiveFailed(fileName);
+    } else if (complete) {
+        const std::string path = wideToUtf8(transfer->finalPath.wstring());
+        g_bridge.sendToJs("{\"type\":\"fileReceived\",\"fileId\":\"" + jsonEscape(fileId) +
+            "\",\"groupId\":\"" + jsonEscape(groupId) +
+            "\",\"from\":\"" + jsonEscape(session->ip) +
+            "\",\"name\":\"" + jsonEscape(fileName) +
+            "\",\"size\":\"" + std::to_string(fileSize) +
+            "\",\"path\":\"" + jsonEscape(path) + "\"}");
+        queueDesktopNotification("收到文件", fileName);
+    }
+}
+
+static void sendFileSendFailed(const std::string& fileId) {
+    g_bridge.sendToJs("{\"type\":\"fileSendFailed\",\"fileId\":\"" +
+                      jsonEscape(fileId) + "\"}");
+}
+
+static void handleSendFileOffer(const std::string& json) {
+    const std::string chatType = getStr(json, "chatType");
+    const std::string chatId = getStr(json, "chatId");
+    const std::string fileId = getStr(json, "fileId");
+    const std::string fileName = getStr(json, "fileName");
+    uint64_t fileSize = 0;
+    if ((chatType != "peer" && chatType != "group") || chatId.empty() ||
+        !isSafeFileId(fileId) || fileName.empty() || fileName.size() > 1024 ||
+        !parseUnsigned(getStr(json, "fileSize"), fileSize) ||
+        fileSize > MAX_TRANSFER_BYTES) {
+        notifyFileOfferReady(fileId, 0);
+        return;
+    }
+
+    std::vector<std::string> targets;
+    if (chatType == "peer") {
+        targets.push_back(chatId);
+    } else {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        auto group = g_groups.find(chatId);
+        if (group != g_groups.end()) {
+            const auto localIps = getLocalIps();
+            const bool member = std::any_of(group->second.members.begin(),
+                group->second.members.end(), [&localIps](const std::string& ip) {
+                    return std::find(localIps.begin(), localIps.end(), ip) != localIps.end();
+                });
+            if (member) {
+                for (const auto& ip : group->second.members) {
+                    if (std::find(localIps.begin(), localIps.end(), ip) == localIps.end() &&
+                        std::find(targets.begin(), targets.end(), ip) == targets.end()) {
+                        targets.push_back(ip);
+                    }
+                }
+            }
+        }
+    }
+
+    const std::string key = outgoingFileOfferKey(chatType, chatId, fileId);
+    if (targets.empty()) {
+        notifyFileOfferReady(fileId, 0);
+        return;
+    }
+    bool duplicateOffer = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        if (g_outgoingFileOffers.find(key) != g_outgoingFileOffers.end()) {
+            duplicateOffer = true;
+        } else {
+            OutgoingFileOffer offer;
+            offer.fileId = fileId;
+            offer.chatType = chatType;
+            offer.chatId = chatId;
+            offer.fileName = fileName;
+            offer.size = fileSize;
+            offer.targets = targets;
+            offer.expiresAt = GetTickCount64() + FILE_OFFER_TIMEOUT_MS;
+            g_outgoingFileOffers.emplace(key, std::move(offer));
+        }
+    }
+    if (duplicateOffer) {
+        notifyFileOfferReady(fileId, 0);
+        return;
+    }
+
+    const std::string groupId = chatType == "group" ? chatId : "";
+    const std::string payload = "{\"fileId\":\"" + jsonEscape(fileId) +
+        "\",\"groupId\":\"" + jsonEscape(groupId) +
+        "\",\"fileName\":\"" + jsonEscape(fileName) +
+        "\",\"fileSize\":\"" + std::to_string(fileSize) + "\"}";
+    for (const auto& target : targets) {
+        if (!sendEncryptedToIp(target, 0x31, payload))
+            recordOutgoingFileOfferResponse(key, target, false);
+    }
+}
+
+static void handleSendFileChunk(const std::string& json) {
+    const std::string chatType = getStr(json, "chatType");
+    const std::string chatId = getStr(json, "chatId");
+    const std::string fileId = getStr(json, "fileId");
+    const std::string fileName = getStr(json, "fileName");
+    const std::string data = getStr(json, "data");
+    uint64_t fileSize = 0, chunkIndex = 0, chunkCount = 0;
+    bool valid = isSafeFileId(fileId) && !fileName.empty() && fileName.size() <= 1024 &&
+        parseUnsigned(getStr(json, "fileSize"), fileSize) &&
+        parseUnsigned(getStr(json, "chunkIndex"), chunkIndex) &&
+        parseUnsigned(getStr(json, "chunkCount"), chunkCount) &&
+        fileSize <= MAX_TRANSFER_BYTES;
+    const uint64_t expectedCount = fileSize == 0 ? 1 :
+        (fileSize + FILE_CHUNK_BYTES - 1) / FILE_CHUNK_BYTES;
+    valid = valid && chunkCount == expectedCount && chunkIndex < chunkCount;
+
+    const std::string transferKey = outgoingFileOfferKey(chatType, chatId, fileId);
+    std::vector<std::string> targets;
+    if (valid) {
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        auto offer = g_outgoingFileOffers.find(transferKey);
+        if (offer != g_outgoingFileOffers.end() && offer->second.ready &&
+            offer->second.fileName == fileName && offer->second.size == fileSize) {
+            targets.assign(offer->second.accepted.begin(), offer->second.accepted.end());
+            offer->second.expiresAt = GetTickCount64() + FILE_OFFER_RETENTION_MS;
+        }
+    }
+    valid = valid && !targets.empty();
+
+    std::vector<unsigned char> decoded;
+    const size_t expectedBytes = !valid || fileSize == 0 ? 0 :
+        static_cast<size_t>(std::min<uint64_t>(
+            FILE_CHUNK_BYTES, fileSize - chunkIndex * FILE_CHUNK_BYTES));
+    valid = valid && decodeBase64(data, decoded) && decoded.size() == expectedBytes;
+
+    if (chunkIndex == 0) g_failedOutgoingTransfers.erase(transferKey);
+    if (!valid) {
+        if (g_failedOutgoingTransfers.insert(transferKey).second) sendFileSendFailed(fileId);
+        if (chunkCount && chunkIndex + 1 == chunkCount) {
+            g_failedOutgoingTransfers.erase(transferKey);
+            std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+            g_outgoingFileOffers.erase(transferKey);
+        }
+        return;
+    }
+
+    bool sent = !targets.empty();
+    const std::string groupId = chatType == "group" ? chatId : "";
+    const std::string payload = "{\"fileId\":\"" + jsonEscape(fileId) +
+        "\",\"groupId\":\"" + jsonEscape(groupId) +
+        "\",\"fileName\":\"" + jsonEscape(fileName) +
+        "\",\"fileSize\":\"" + std::to_string(fileSize) +
+        "\",\"chunkIndex\":\"" + std::to_string(chunkIndex) +
+        "\",\"chunkCount\":\"" + std::to_string(chunkCount) +
+        "\",\"data\":\"" + data + "\"}";
+    for (const auto& target : targets) {
+        if (!sendEncryptedToIp(target, 0x30, payload)) sent = false;
+    }
+
+    if (!sent) {
+        if (g_failedOutgoingTransfers.insert(transferKey).second) sendFileSendFailed(fileId);
+        if (chunkIndex + 1 == chunkCount) {
+            g_failedOutgoingTransfers.erase(transferKey);
+            std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+            g_outgoingFileOffers.erase(transferKey);
+        }
+        return;
+    }
+    if (chunkIndex + 1 == chunkCount) {
+        if (g_failedOutgoingTransfers.erase(transferKey) == 0)
+            g_bridge.sendToJs("{\"type\":\"fileSent\",\"fileId\":\"" +
+                              jsonEscape(fileId) + "\"}");
+        std::lock_guard<std::mutex> lk(g_fileTransferMutex);
+        g_outgoingFileOffers.erase(transferKey);
+    }
+}
+
+// ---------- 读线程 ----------
+static void readerLoop(std::shared_ptr<PeerSession> session) {
+    SOCKET s = session->sock;
+    std::vector<unsigned char> payload;
+
+    while (g_running.load()) {
+        uint8_t type = 0;
+        if (!recvFrame(s, type, payload)) break;
+
+        std::string plain;
+        try {
+            plain = crypto_ns::decryptToString(session->rxKey, payload.data(), payload.size());
+        } catch (const std::exception& e) {
+            printf("[%s] decrypt failed: %s\n", session->ip.c_str(), e.what());
+            fflush(stdout);
+            break;
+        }
+        printf("[%s] type=0x%02x %s\n", session->ip.c_str(), type, plain.c_str());
+        fflush(stdout);
+
+        if (type == 0x10) {
+            pushPrivateMessage(session->ip, plain, "");
+            queueDesktopNotification(peerNotificationName(session->ip), plain);
+        } else if (type == 0x12) {
+            const std::string messageId = getStr(plain, "messageId");
+            if (!messageId.empty()) {
+                rememberRetractableMessage(peerMessageKey(session->ip, messageId));
+                g_bridge.sendToJs("{\"type\":\"privateMessageId\",\"from\":\"" +
+                    jsonEscape(session->ip) + "\",\"messageId\":\"" +
+                    jsonEscape(messageId) + "\"}");
+            }
+        } else if (type == 0x11) {
+            const std::string messageId = getStr(plain, "messageId");
+            if (!messageId.empty() &&
+                consumeRetractableMessage(peerMessageKey(session->ip, messageId))) {
+                pushMessageRetracted("peer", session->ip, messageId);
+            }
+        } else if (type == 0x20) {
+            // 群邀请
+            PendingInvite iv;
+            iv.inviteId = getStr(plain, "inviteId");
+            iv.groupId  = getStr(plain, "groupId");
+            iv.name     = getStr(plain, "name");
+            iv.inviter  = session->ip;
+            if (!iv.inviteId.empty()) {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                g_pendingInvites[iv.inviteId] = iv;
+                g_inviteToGroup[iv.inviteId] = iv.groupId;
+            }
+            pushStateToJs();
+        } else if (type == 0x21) {
+            // 邀请响应
+            std::string inviteId = getStr(plain, "inviteId");
+            bool accept = getBool(plain, "accept");
+            std::string groupId;
+            {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                auto it = g_inviteToGroup.find(inviteId);
+                if (it != g_inviteToGroup.end()) groupId = it->second;
+            }
+            if (!groupId.empty()) {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                auto git = g_groups.find(groupId);
+                if (git != g_groups.end()) {
+                    if (accept) {
+                        auto& members = git->second.members;
+                        if (std::find(members.begin(), members.end(), session->ip) == members.end()) {
+                            members.push_back(session->ip);
+                            ++git->second.epoch;
+                        }
+                    }
+                }
+                g_inviteToGroup.erase(inviteId);
+            }
+            if (accept && !groupId.empty()) {
+                Group updated;
+                {
+                    std::lock_guard<std::mutex> lk(g_groupMutex);
+                    auto it = g_groups.find(groupId);
+                    if (it != g_groups.end()) updated = it->second;
+                }
+                persistGroups();
+                if (!updated.groupId.empty()) broadcastGroupUpdate(updated);
+            }
+            pushStateToJs();
+        } else if (type == 0x22) {
+            // 群消息
+            std::string groupId = getStr(plain, "groupId");
+            std::string from    = getStr(plain, "from");
+            std::string text    = getStr(plain, "text");
+            const std::string messageId = getStr(plain, "messageId");
+            if (from.empty()) from = session->ip;
+            if (!messageId.empty() && from != session->ip) continue;
+            if (!messageId.empty()) {
+                bool isMember = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_groupMutex);
+                    const auto group = g_groups.find(groupId);
+                    isMember = group != g_groups.end() &&
+                        std::find(group->second.members.begin(), group->second.members.end(),
+                                  session->ip) != group->second.members.end();
+                }
+                if (!isMember) continue;
+                rememberRetractableMessage(groupMessageKey(groupId, from, messageId));
+            }
+            pushGroupMessage(groupId, from, text, messageId, false);
+            std::string groupName = groupId;
+            {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                auto it = g_groups.find(groupId);
+                if (it != g_groups.end()) groupName = it->second.name;
+            }
+            queueDesktopNotification("群聊 · " + groupName, text);
+        } else if (type == 0x24) {
+            const std::string groupId = getStr(plain, "groupId");
+            const std::string from = getStr(plain, "from");
+            const std::string messageId = getStr(plain, "messageId");
+            if (groupId.empty() || messageId.empty() || from != session->ip) continue;
+            bool isMember = false;
+            {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                const auto group = g_groups.find(groupId);
+                isMember = group != g_groups.end() &&
+                    std::find(group->second.members.begin(), group->second.members.end(),
+                              session->ip) != group->second.members.end();
+            }
+            if (isMember && consumeRetractableMessage(
+                    groupMessageKey(groupId, from, messageId))) {
+                pushMessageRetracted("group", groupId, messageId);
+            }
+        } else if (type == 0x23) {
+            const std::string action = getStr(plain, "action");
+            const std::string groupId = getStr(plain, "groupId");
+            bool changed = false;
+            Group updated;
+            if (action == "sync") {
+                Group incoming;
+                incoming.groupId = groupId;
+                incoming.name = sanitizeGroupName(getStr(plain, "name"));
+                incoming.owner = getStr(plain, "owner");
+                incoming.members = splitMembers(getStr(plain, "members"));
+                incoming.isOwner = isLocalIp(incoming.owner);
+                incoming.epoch = 1;
+                const std::string epochText = getStr(plain, "epoch");
+                if (!epochText.empty()) incoming.epoch = std::max(1, std::atoi(epochText.c_str()));
+
+                const bool includesSelf = std::any_of(
+                    incoming.members.begin(), incoming.members.end(),
+                    [](const std::string& member) { return isLocalIp(member); });
+                if (!groupId.empty() && !incoming.name.empty() &&
+                    !incoming.owner.empty() && includesSelf &&
+                    session->ip == incoming.owner) {
+                    std::lock_guard<std::mutex> lk(g_groupMutex);
+                    auto existing = g_groups.find(groupId);
+                    if (existing == g_groups.end() ||
+                        (existing->second.owner == session->ip &&
+                         incoming.epoch >= existing->second.epoch)) {
+                        g_groups[groupId] = incoming;
+                        updated = incoming;
+                        changed = true;
+                    }
+                }
+            } else if (action == "removed" || action == "dissolved") {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                auto existing = g_groups.find(groupId);
+                if (existing != g_groups.end() && existing->second.owner == session->ip) {
+                    g_groups.erase(existing);
+                    changed = true;
+                }
+            } else if (action == "leave") {
+                {
+                    std::lock_guard<std::mutex> lk(g_groupMutex);
+                    auto existing = g_groups.find(groupId);
+                    if (existing != g_groups.end() && existing->second.isOwner &&
+                        existing->second.owner != session->ip) {
+                        auto& members = existing->second.members;
+                        auto member = std::find(members.begin(), members.end(), session->ip);
+                        if (member != members.end()) {
+                            members.erase(member);
+                            existing->second.epoch++;
+                            updated = existing->second;
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) broadcastGroupUpdate(updated);
+            }
+            if (changed) {
+                persistGroups();
+                pushStateToJs();
+            }
+        } else if (type == 0x30) {
+            handleIncomingFileChunk(session, plain);
+        } else if (type == 0x31) {
+            handleIncomingFileOffer(session, plain);
+        } else if (type == 0x32) {
+            handleIncomingFileOfferResponse(session, plain);
+        } else {
+            printf("[%s] unknown frame type 0x%02x\n", session->ip.c_str(), type);
+            fflush(stdout);
+        }
+    }
+
+    printf("[%s] disconnected\n", session->ip.c_str());
+    fflush(stdout);
+    closesocket(s);
+    {
+        std::lock_guard<std::mutex> lk(g_peersMutex);
+        g_peers.erase(s);
+        g_sessions.erase(s);
+    }
+    if (g_running.load()) pushStateToJs();
+}
+
+static void registerSession(SOCKET s, const std::string& ip,
+                            const crypto_ns::SessionKeys& keys) {
+    auto session = std::make_shared<PeerSession>();
+    session->sock = s;
+    session->ip = ip;
+    session->rxKey = keys.rxKey;
+    session->txKey = keys.txKey;
+    {
+        std::lock_guard<std::mutex> lk(g_peersMutex);
+        g_peers[s] = ip;
+        g_sessions[s] = session;
+    }
+    std::thread(readerLoop, session).detach();
+}
+
+// ---------- 群组操作 ----------
+static std::string genId(const char* prefix) {
+    static std::atomic<uint64_t> seq{1};
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s-%llu-%llu", prefix,
+             (unsigned long long)GetTickCount64(),
+             (unsigned long long)seq++);
+    return buf;
+}
+
+static void handleCreateGroup(const std::string& name, const std::string& inviteesCsv) {
+    const std::string safeName = sanitizeGroupName(name);
+    if (safeName.empty()) {
+        g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"群名称不能为空\"}");
+        return;
+    }
+    std::string groupId = genId("grp");
+    auto localIps = getLocalIps();
+    std::string owner = localIps.empty() ? "" : localIps[0];
+
+    Group g;
+    g.groupId = groupId;
+    g.name = safeName;
+    g.owner = owner;
+    g.isOwner = true;
+    g.epoch = 1;
+    if (!owner.empty()) g.members.push_back(owner);
+
+    // 解析逗号分隔的 invitees
+    std::vector<std::string> invitees;
+    size_t start = 0;
+    while (start < inviteesCsv.size()) {
+        auto comma = inviteesCsv.find(',', start);
+        std::string ip = (comma == std::string::npos)
+            ? inviteesCsv.substr(start)
+            : inviteesCsv.substr(start, comma - start);
+        if (!ip.empty()) invitees.push_back(ip);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        g_groups[groupId] = g;
+    }
+    persistGroups();
+
+    // 给每个邀请人发 0x20
+    for (const auto& ip : invitees) {
+        std::string inviteId = genId("inv");
+        std::string payload = "{\"inviteId\":\"" + jsonEscape(inviteId) +
+                              "\",\"groupId\":\"" + jsonEscape(groupId) +
+                              "\",\"name\":\"" + jsonEscape(safeName) +
+                              "\",\"inviter\":\"" + jsonEscape(owner) + "\"}";
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            g_inviteToGroup[inviteId] = groupId;
+        }
+        bool ok = sendEncryptedToIp(ip, 0x20, payload);
+        printf("[group] invite %s -> %s (%s)\n",
+               ip.c_str(), safeName.c_str(), ok ? "sent" : "no session");
+        fflush(stdout);
+        if (!ok) g_bridge.sendToJs("{\"type\":\"inviteFailed\"}");
+    }
+    pushStateToJs();
+}
+
+static void handleRespondInvite(const std::string& inviteId, bool accept) {
+    PendingInvite iv;
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        auto it = g_pendingInvites.find(inviteId);
+        if (it == g_pendingInvites.end()) return;
+        iv = it->second;
+        g_pendingInvites.erase(it);
+    }
+    auto localIps = getLocalIps();
+    std::string myIp = localIps.empty() ? "" : localIps[0];
+
+    Group previousGroup;
+    bool hadPreviousGroup = false;
+    if (accept) {
+        Group group;
+        group.groupId = iv.groupId;
+        group.name = sanitizeGroupName(iv.name);
+        group.owner = iv.inviter;
+        group.isOwner = false;
+        group.epoch = 1;
+        if (!iv.inviter.empty()) group.members.push_back(iv.inviter);
+        if (!myIp.empty() && std::find(group.members.begin(), group.members.end(), myIp) == group.members.end())
+            group.members.push_back(myIp);
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto existing = g_groups.find(group.groupId);
+            if (existing != g_groups.end() && existing->second.owner == iv.inviter) {
+                previousGroup = existing->second;
+                hadPreviousGroup = true;
+                group = existing->second;
+                group.name = sanitizeGroupName(iv.name);
+                group.isOwner = false;
+                if (!iv.inviter.empty() &&
+                    std::find(group.members.begin(), group.members.end(), iv.inviter) == group.members.end())
+                    group.members.push_back(iv.inviter);
+                if (!myIp.empty() &&
+                    std::find(group.members.begin(), group.members.end(), myIp) == group.members.end())
+                    group.members.push_back(myIp);
+            }
+            g_groups[group.groupId] = group;
+        }
+        persistGroups();
+    }
+
+    std::string payload = "{\"inviteId\":\"" + jsonEscape(inviteId) +
+                          "\",\"groupId\":\"" + jsonEscape(iv.groupId) +
+                          "\",\"accept\":" + (accept ? "true" : "false") + "}";
+    bool ok = sendEncryptedToIp(iv.inviter, 0x21, payload);
+    printf("[group] respond invite %s -> %s (%s) accept=%d\n",
+           inviteId.c_str(), iv.inviter.c_str(), ok ? "sent" : "no session", accept);
+    fflush(stdout);
+    if (!ok) g_bridge.sendToJs("{\"type\":\"respondFailed\"}");
+
+    if (accept && !ok) {
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            if (hadPreviousGroup) g_groups[iv.groupId] = previousGroup;
+            else g_groups.erase(iv.groupId);
+        }
+        persistGroups();
+    }
+    pushStateToJs();
+}
+
+static void handleManageGroup(const std::string& action, const std::string& groupId,
+                              const std::string& name, const std::string& memberIpsCsv,
+                              const std::string& memberIp) {
+    Group group;
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        auto it = g_groups.find(groupId);
+        if (it == g_groups.end()) {
+            g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"找不到群聊\"}");
+            return;
+        }
+        group = it->second;
+    }
+
+    const bool owner = group.isOwner && isLocalIp(group.owner);
+    if (action == "rename" && owner) {
+        const std::string safeName = sanitizeGroupName(name);
+        if (safeName.empty()) {
+            g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"群名称不能为空\"}");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto it = g_groups.find(groupId);
+            if (it == g_groups.end()) return;
+            it->second.name = safeName;
+            ++it->second.epoch;
+            group = it->second;
+        }
+        persistGroups();
+        broadcastGroupUpdate(group);
+        pushStateToJs();
+        return;
+    }
+
+    if (action == "invite" && owner) {
+        for (const auto& ip : splitMembers(memberIpsCsv)) {
+            if (std::find(group.members.begin(), group.members.end(), ip) != group.members.end())
+                continue;
+            const std::string inviteId = genId("inv");
+            const std::string payload = "{\"inviteId\":\"" + jsonEscape(inviteId) +
+                "\",\"groupId\":\"" + jsonEscape(group.groupId) +
+                "\",\"name\":\"" + jsonEscape(group.name) +
+                "\",\"inviter\":\"" + jsonEscape(group.owner) + "\"}";
+            {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                g_inviteToGroup[inviteId] = groupId;
+            }
+            if (!sendEncryptedToIp(ip, 0x20, payload)) {
+                g_bridge.sendToJs("{\"type\":\"inviteFailed\"}");
+            }
+        }
+        return;
+    }
+    if (action == "remove" && owner) {
+        if (memberIp.empty() || memberIp == group.owner ||
+            std::find(group.members.begin(), group.members.end(), memberIp) == group.members.end()) {
+            g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"无法移除此成员\"}");
+            return;
+        }
+        sendEncryptedToIp(memberIp, 0x23, groupUpdatePayload(group, "removed"));
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto it = g_groups.find(groupId);
+            if (it == g_groups.end()) return;
+            auto& members = it->second.members;
+            members.erase(std::remove(members.begin(), members.end(), memberIp), members.end());
+            ++it->second.epoch;
+            group = it->second;
+        }
+        persistGroups();
+        broadcastGroupUpdate(group);
+        pushStateToJs();
+        return;
+    }
+
+    if (action == "leave" && !owner) {
+        sendEncryptedToIp(group.owner, 0x23, groupUpdatePayload(group, "leave"));
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            g_groups.erase(groupId);
+        }
+        persistGroups();
+        pushStateToJs();
+        return;
+    }
+
+    if (action == "dissolve" && owner) {
+        const std::string payload = groupUpdatePayload(group, "dissolved");
+        std::vector<std::string> remoteMembers;
+        const auto localIps = getLocalIps();
+        for (const auto& member : group.members) {
+            if (std::find(localIps.begin(), localIps.end(), member) == localIps.end()) {
+                remoteMembers.push_back(member);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            g_groups.erase(groupId);
+        }
+        persistGroups();
+        pushStateToJs();
+        std::thread([members = std::move(remoteMembers), payload] {
+            for (const auto& member : members) {
+                sendEncryptedToIp(member, 0x23, payload);
+            }
+        }).detach();
+        return;
+    }
+
+    g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"无权执行此操作\"}");
+}
+
+// ---------- JS -> C++ ----------
+static void handleJsMessage(const std::string& json) {
+    const std::string type = getStr(json, "type");
+    if (type == "unlockApp" || type == "setAppLock" || type == "saveChatHistory" ||
+        type == "sendPrivate" || type == "sendGroup" ||
+        type == "sendFileOffer" || type == "sendFileChunk" ||
+        type == "respondFileOffer") {
+        printf("[js->cpp] %s <redacted>\n", type.c_str());
+    } else {
+        printf("[js->cpp] %s\n", json.c_str());
+    }
+    fflush(stdout);
+
+    if (type == "ready") {
+        if (!g_appLockEnabled.load() && !g_appLockConfigError) g_appLocked.store(false);
+        sendAppLockState();
+        if (!g_appLocked.load() && !g_appLockConfigError) sendChatHistory();
+        return;
+    }
+    if (type == "unlockApp") {
+        if (!g_appLockEnabled.load() || g_appLockConfigError ||
+            !verifyAppPassword(getStr(json, "password"))) {
+            g_bridge.sendToJs("{\"type\":\"appUnlockFailed\",\"message\":\"密码错误，请重试\"}");
+            return;
+        }
+        g_appLocked.store(false);
+        sendAppLockState();
+        sendChatHistory();
+        return;
+    }
+    if (type == "historyReady") {
+        if (!g_appLocked.load() && !g_appLockConfigError) {
+            if (!startNetworking()) {
+                g_bridge.sendToJs("{\"type\":\"networkFailed\",\"message\":\"网络服务启动失败\"}");
+            } else {
+                pushStateToJs(true);
+            }
+        }
+        return;
+    }
+    if (g_appLocked.load() || g_appLockConfigError) return;
+
+    if (type == "setAppLock") {
+        const bool enabled = getBool(json, "enabled");
+        std::string currentPassword = getStr(json, "currentPassword");
+        std::string password = getStr(json, "password");
+        const bool currentPasswordValid = !g_appLockEnabled.load() ||
+            (!currentPassword.empty() && verifyAppPassword(currentPassword));
+        if (!currentPassword.empty()) sodium_memzero(currentPassword.data(), currentPassword.size());
+        if (!currentPasswordValid) {
+            g_bridge.sendToJs("{\"type\":\"appLockSettingsFailed\",\"message\":\"当前密码不正确\"}");
+            return;
+        }
+        if (enabled) {
+            if (password.size() < 6 || password.size() > 256) {
+                if (!password.empty()) sodium_memzero(password.data(), password.size());
+                g_bridge.sendToJs("{\"type\":\"appLockSettingsFailed\",\"message\":\"新密码至少需要 6 个字符\"}");
+                return;
+            }
+            char hash[crypto_pwhash_STRBYTES]{};
+            const int hashResult = crypto_pwhash_str(hash, password.c_str(), password.size(),
+                                  crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                                  crypto_pwhash_MEMLIMIT_INTERACTIVE);
+            if (!password.empty()) sodium_memzero(password.data(), password.size());
+            if (hashResult != 0) {
+                g_bridge.sendToJs("{\"type\":\"appLockSettingsFailed\",\"message\":\"密码加密失败，请稍后重试\"}");
+                return;
+            }
+            if (!persistAppLock(hash)) {
+                sodium_memzero(hash, sizeof(hash));
+                g_bridge.sendToJs("{\"type\":\"appLockSettingsFailed\",\"message\":\"应用锁配置保存失败\"}");
+                return;
+            }
+            g_appLockHash = hash;
+            sodium_memzero(hash, sizeof(hash));
+            g_appLockEnabled.store(true);
+        } else {
+            if (!g_appLockEnabled.load() || !persistAppLock("")) {
+                g_bridge.sendToJs("{\"type\":\"appLockSettingsFailed\",\"message\":\"关闭应用锁失败\"}");
+                return;
+            }
+            g_appLockHash.clear();
+            g_appLockEnabled.store(false);
+        }
+        g_bridge.sendToJs(std::string("{\"type\":\"appLockSettingsChanged\",\"enabled\":") +
+                          (g_appLockEnabled.load() ? "true}" : "false}"));
+        return;
+    }
+    if (type == "saveChatHistory") {
+        if (!persistChatHistory(getStr(json, "data"))) {
+            g_bridge.sendToJs("{\"type\":\"chatHistorySaveFailed\"}");
+        } else {
+            g_bridge.sendToJs("{\"type\":\"chatHistorySaved\"}");
+        }
+        return;
+    }
+    if (type == "setAnimationSpeed") {
+        uint64_t speed = 0;
+        if (!parseUnsigned(getStr(json, "speed"), speed) || speed < 50 || speed > 200) {
+            g_bridge.sendToJs("{\"type\":\"animationSpeedFailed\"}");
+            return;
+        }
+        g_animationSpeedPercent.store(static_cast<int>(speed));
+        if (g_toastWebView && g_toastPageReady) {
+            const std::string script = "window.setAnimationSpeed(" + std::to_string(speed) + ")";
+            g_toastWebView->ExecuteScript(utf8ToWide(script).c_str(), nullptr);
+        }
+        return;
+    }
+    if (type == "getState" || type == "refreshPeers") {
+        pushStateToJs(true);
+        return;
+    }
+    if (type == "setProfile") {
+        std::string name = getStr(json, "name");
+        if (!name.empty()) {
+            if (!discovery_ns::set_name(name)) {
+                g_bridge.sendToJs("{\"type\":\"profileFailed\"}");
+                return;
+            }
+            std::lock_guard<std::mutex> lk(g_uiMutex);
+            g_displayName = name;
+            printf("[main] displayName -> %s\n", name.c_str());
+            fflush(stdout);
+        }
+        pushStateToJs();
+        return;
+    }
+    if (type == "setNotificationPreference") {
+        const bool enabled = getBool(json, "enabled");
+        g_desktopNotificationsEnabled.store(enabled);
+        if (!persistNotificationPreference(enabled)) {
+            g_bridge.sendToJs("{\"type\":\"notificationPreferenceFailed\"}");
+        }
+        if (!enabled) {
+            g_pendingNotificationCount = 0;
+            KillTimer(g_hwnd, DESKTOP_NOTIFICATION_TIMER);
+            if (g_toastWindow) {
+                KillTimer(g_toastWindow, TOAST_ANIMATION_TIMER);
+                ShowWindow(g_toastWindow, SW_HIDE);
+            }
+        }
+        return;
+    }
+    if (type == "setNotificationPosition") {
+        const std::string position = getStr(json, "position");
+        if (!isValidNotificationPosition(position)) {
+            g_bridge.sendToJs("{\"type\":\"notificationPositionFailed\"}");
+            return;
+        }
+        g_notificationPosition = position;
+        if (!persistNotificationPreference(g_desktopNotificationsEnabled.load())) {
+            g_bridge.sendToJs("{\"type\":\"notificationPositionFailed\"}");
+        }
+        return;
+    }
+    if (type == "setNotificationTheme") {
+        const std::string theme = getStr(json, "theme");
+        if (!isValidNotificationTheme(theme)) {
+            g_bridge.sendToJs("{\"type\":\"notificationThemeFailed\"}");
+            return;
+        }
+        g_notificationTheme = theme;
+        if (g_toastWebView && g_toastPageReady) {
+            const std::string script = "window.setTheme(" + jsString(theme) + ")";
+            g_toastWebView->ExecuteScript(utf8ToWide(script).c_str(), nullptr);
+        }
+        return;
+    }
+    if (type == "manageGroup") {
+        handleManageGroup(getStr(json, "action"), getStr(json, "groupId"),
+                          getStr(json, "name"), getStr(json, "memberIps"),
+                          getStr(json, "memberIp"));
+        return;
+    }
+    if (type == "sendFileChunk") {
+        handleSendFileChunk(json);
+        return;
+    }
+    if (type == "sendFileOffer") {
+        handleSendFileOffer(json);
+        return;
+    }
+    if (type == "respondFileOffer") {
+        respondToIncomingFileOffer(getStr(json, "from"), getStr(json, "groupId"),
+                                   getStr(json, "fileId"), getBool(json, "accept"));
+        return;
+    }
+    if (type == "retractMessage") {
+        const std::string chatType = getStr(json, "chatType");
+        const std::string chatId = getStr(json, "chatId");
+        const std::string messageId = getStr(json, "messageId");
+        bool ok = false;
+        if (chatType == "peer" && !chatId.empty() && !messageId.empty()) {
+            const std::string key = peerMessageKey(chatId, messageId);
+            if (retractableMessageExists(key)) {
+                const std::string payload = "{\"messageId\":\"" +
+                    jsonEscape(messageId) + "\"}";
+                ok = sendEncryptedToIp(chatId, 0x11, payload);
+                if (ok) consumeRetractableMessage(key);
+            }
+        } else if (chatType == "group" && !chatId.empty() && !messageId.empty()) {
+            Group group;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(g_groupMutex);
+                const auto it = g_groups.find(chatId);
+                if (it != g_groups.end()) {
+                    group = it->second;
+                    found = true;
+                }
+            }
+            const auto localIps = getLocalIps();
+            const std::string myIp = localIps.empty() ? "" : localIps[0];
+            const std::string key = groupMessageKey(chatId, myIp, messageId);
+            if (found && !myIp.empty() &&
+                std::find(group.members.begin(), group.members.end(), myIp) != group.members.end() &&
+                consumeRetractableMessage(key)) {
+                broadcastGroupRetraction(group, myIp, messageId);
+                ok = true;
+            }
+        }
+        if (ok && chatType == "group") {
+            g_bridge.sendToJs("{\"type\":\"messageRetractResult\",\"chatType\":\"group\",\"chatId\":\"" +
+                jsonEscape(chatId) + "\",\"messageId\":\"" + jsonEscape(messageId) +
+                "\",\"ok\":true}");
+        } else {
+            g_bridge.sendToJs("{\"type\":\"messageRetractResult\",\"chatType\":\"" +
+                jsonEscape(chatType) + "\",\"chatId\":\"" + jsonEscape(chatId) +
+                "\",\"messageId\":\"" + jsonEscape(messageId) +
+                "\",\"ok\":" + (ok ? "true}" : "false}"));
+        }
+        return;
+    }
+    if (type == "sendPrivate") {
+        std::string to = getStr(json, "to");
+        std::string text = getStr(json, "text");
+        const std::string messageId = getStr(json, "messageId");
+        const std::string key = peerMessageKey(to, messageId);
+        const bool messageSent = !to.empty() && !text.empty() &&
+            sendEncryptedToIp(to, 0x10, text);
+        const bool retractable = messageSent && !messageId.empty() &&
+            sendEncryptedToIp(to, 0x12,
+                "{\"messageId\":\"" + jsonEscape(messageId) + "\"}");
+        if (retractable) rememberRetractableMessage(key);
+        const bool ok = messageSent;
+        if (ok) {
+            g_bridge.sendToJs("{\"type\":\"privateMessageSent\",\"to\":\"" +
+                              jsonEscape(to) + "\",\"text\":\"" + jsonEscape(text) +
+                              "\",\"messageId\":\"" + jsonEscape(messageId) +
+                              "\",\"retractable\":" + (retractable ? "true}" : "false}"));
+        } else {
+            g_bridge.sendToJs("{\"type\":\"sendFailed\",\"messageId\":\"" +
+                              jsonEscape(messageId) + "\"}");
+        }
+        printf("[main] sendPrivate to %s -> %s\n", to.c_str(), ok ? "ok" : "failed");
+        fflush(stdout);
+        return;
+    }
+    if (type == "sendGroup") {
+        std::string groupId = getStr(json, "groupId");
+        std::string text = getStr(json, "text");
+        const std::string messageId = getStr(json, "messageId");
+        Group g;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto it = g_groups.find(groupId);
+            if (it != g_groups.end()) { g = it->second; found = true; }
+        }
+        if (!found || text.empty() || messageId.empty()) {
+            g_bridge.sendToJs("{\"type\":\"groupMessageFailed\",\"messageId\":\"" +
+                jsonEscape(messageId) + "\"}");
+            printf("[group] send: invalid group or message %s\n", groupId.c_str());
+            return;
+        }
+        auto localIps = getLocalIps();
+        std::string myIp = localIps.empty() ? "" : localIps[0];
+        if (myIp.empty()) {
+            g_bridge.sendToJs("{\"type\":\"groupMessageFailed\",\"messageId\":\"" +
+                jsonEscape(messageId) + "\"}");
+            return;
+        }
+        rememberRetractableMessage(groupMessageKey(groupId, myIp, messageId));
+        broadcastGroupMessage(g, text, myIp, messageId);
+        pushGroupMessage(groupId, myIp, text, messageId, true);
+        g_bridge.sendToJs("{\"type\":\"groupMessageSent\",\"groupId\":\"" +
+            jsonEscape(groupId) + "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}");
+        printf("[group] broadcast to %zu members\n", g.members.size());
+        fflush(stdout);
+        return;
+    }
+    if (type == "createGroup") {
+        std::string name = getStr(json, "name");
+        std::string invitees = getStr(json, "invitees");
+        handleCreateGroup(name, invitees);
+        return;
+    }
+    if (type == "respondInvite") {
+        std::string inviteId = getStr(json, "inviteId");
+        bool accept = getBool(json, "accept");
+        handleRespondInvite(inviteId, accept);
+        return;
+    }
+}
+
+// ---------- 窗口过程 ----------
+static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SIZE) { g_bridge.resize(); return 0; }
+    if (m == WM_APP + 1) { g_bridge.handlePostedMessage(l); return 0; }  // 新增
+    if (m == WM_APP_NATIVE_NOTIFICATION) {
+        std::unique_ptr<NativeNotification> notice(
+            reinterpret_cast<NativeNotification*>(l));
+        if (notice && g_desktopNotificationsEnabled.load() && !g_appLocked.load()) {
+            ++g_pendingNotificationCount;
+            g_pendingNotificationTitle = std::move(notice->title);
+            g_pendingNotificationBody = std::move(notice->body);
+            showNextDesktopNotification(h);
+        }
+        return 0;
+    }
+    if (m == WM_TIMER && w == DESKTOP_NOTIFICATION_TIMER) {
+        KillTimer(h, DESKTOP_NOTIFICATION_TIMER);
+        showNextDesktopNotification(h);
+        return 0;
+    }
+    if (m == WM_DESTROY) {
+        g_running.store(false);
+        KillTimer(h, DESKTOP_NOTIFICATION_TIMER);
+        if (g_toastWindow && IsWindow(g_toastWindow)) DestroyWindow(g_toastWindow);
+        g_toastWindow = nullptr;
+        g_hwnd = nullptr;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static std::wstring getExeDirW() {
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    PathRemoveFileSpecW(buf);
+    return buf;
+}
+
+static std::filesystem::path groupsFilePath() {
+    return std::filesystem::path(getExeDirW()) / L"groups.dat";
+}
+
+static bool persistGroups() {
+    std::lock_guard<std::mutex> persistLock(g_groupPersistMutex);
+    std::vector<Group> groups;
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        groups.reserve(g_groups.size());
+        for (const auto& entry : g_groups) groups.push_back(entry.second);
+    }
+
+    const std::filesystem::path path = groupsFilePath();
+    std::filesystem::path temporaryPath = path;
+    temporaryPath += L".tmp";
+    std::ofstream out(temporaryPath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        printf("[groups] could not open persistence file for writing\n");
+        fflush(stdout);
+        return false;
+    }
+    out << "LANCHAT_GROUPS_V1\n" << groups.size() << '\n';
+    for (const auto& group : groups) {
+        out << std::quoted(group.groupId) << ' '
+            << std::quoted(group.name) << ' '
+            << std::quoted(group.owner) << ' '
+            << group.isOwner << ' ' << group.epoch << ' '
+            << group.members.size();
+        for (const auto& member : group.members) out << ' ' << std::quoted(member);
+        out << '\n';
+    }
+    out.flush();
+    if (!out) {
+        printf("[groups] failed writing persistence file\n");
+        fflush(stdout);
+        return false;
+    }
+    out.close();
+    if (!MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        printf("[groups] could not replace persistence file: %lu\n", GetLastError());
+        fflush(stdout);
+        return false;
+    }
+    return true;
+}
+
+static bool loadGroups() {
+    const std::filesystem::path path = groupsFilePath();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::error_code error;
+        if (std::filesystem::exists(path, error) || error) {
+            printf("[groups] could not open persistence file for reading\n");
+            fflush(stdout);
+            return false;
+        }
+        return true;
+    }
+
+    std::string magic;
+    size_t count = 0;
+    if (!(in >> magic >> count) || magic != "LANCHAT_GROUPS_V1" || count > 10000) {
+        printf("[groups] persistence file has an invalid header\n");
+        fflush(stdout);
+        return false;
+    }
+
+    std::unordered_map<std::string, Group> restored;
+    for (size_t i = 0; i < count; ++i) {
+        Group group;
+        bool wasOwner = false;
+        size_t memberCount = 0;
+        if (!(in >> std::quoted(group.groupId) >> std::quoted(group.name) >>
+              std::quoted(group.owner) >> wasOwner >> group.epoch >> memberCount) ||
+            group.groupId.empty() || group.name.empty() || memberCount > 256) {
+            printf("[groups] persistence file contains an invalid group record\n");
+            fflush(stdout);
+            return false;
+        }
+        group.name = sanitizeGroupName(group.name);
+        group.isOwner = wasOwner && isLocalIp(group.owner);
+        for (size_t member = 0; member < memberCount; ++member) {
+            std::string ip;
+            if (!(in >> std::quoted(ip)) || ip.empty()) {
+                printf("[groups] persistence file contains an invalid member\n");
+                fflush(stdout);
+                return false;
+            }
+            group.members.push_back(std::move(ip));
+        }
+        restored[group.groupId] = std::move(group);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_groupMutex);
+        g_groups = std::move(restored);
+    }
+    printf("[groups] restored %zu group(s)\n", count);
+    fflush(stdout);
+    return true;
+}
+
+static std::filesystem::path notificationPreferencePath() {
+    return std::filesystem::path(getExeDirW()) / L"notifications.dat";
+}
+
+static bool persistNotificationPreference(bool enabled) {
+    const std::filesystem::path path = notificationPreferencePath();
+    std::filesystem::path temporaryPath = path;
+    temporaryPath += L".tmp";
+    std::ofstream out(temporaryPath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        printf("[notification] could not open preference file for writing\n");
+        fflush(stdout);
+        return false;
+    }
+    out << (enabled ? 1 : 0) << '\n' << g_notificationPosition << '\n';
+    out.flush();
+    if (!out) {
+        printf("[notification] failed writing preference file\n");
+        fflush(stdout);
+        return false;
+    }
+    out.close();
+    if (!MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        printf("[notification] could not replace preference file: %lu\n", GetLastError());
+        fflush(stdout);
+        return false;
+    }
+    return true;
+}
+
+static bool loadNotificationPreference() {
+    const std::filesystem::path path = notificationPreferencePath();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::error_code error;
+        if (std::filesystem::exists(path, error) || error) {
+            printf("[notification] could not read preference file\n");
+            fflush(stdout);
+            return false;
+        }
+        return true;
+    }
+    int enabled = 1;
+    if (!(in >> enabled) || (enabled != 0 && enabled != 1)) {
+        printf("[notification] preference file is invalid; keeping notifications enabled\n");
+        fflush(stdout);
+        return false;
+    }
+    g_desktopNotificationsEnabled.store(enabled == 1);
+    std::string position;
+    if (in >> position) {
+        if (isValidNotificationPosition(position)) {
+            g_notificationPosition = position;
+        } else {
+            printf("[notification] invalid position in preference file; keeping top-right\n");
+            fflush(stdout);
+        }
+    }
+    return true;
+}
+
+static std::filesystem::path appLockPath() {
+    return std::filesystem::path(getExeDirW()) / L"app-lock.dat";
+}
+
+static std::filesystem::path chatHistoryPath() {
+    return std::filesystem::path(getExeDirW()) / L"chat-history.dat";
+}
+
+static bool persistAppLock(const std::string& hash) {
+    const auto path = appLockPath();
+    if (hash.empty()) {
+        if (DeleteFileW(path.c_str())) return true;
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    auto temporaryPath = path;
+    temporaryPath += L".tmp";
+    std::ofstream out(temporaryPath, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(hash.data(), static_cast<std::streamsize>(hash.size()));
+    out.put('\n');
+    out.flush();
+    if (!out) {
+        out.close();
+        DeleteFileW(temporaryPath.c_str());
+        return false;
+    }
+    out.close();
+    if (MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temporaryPath.c_str());
+    return false;
+}
+
+static bool loadAppLock() {
+    const auto path = appLockPath();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::error_code error;
+        if (std::filesystem::exists(path, error) || error) {
+            g_appLockConfigError = true;
+            g_appLocked.store(true);
+            return false;
+        }
+        g_appLockEnabled.store(false);
+        g_appLocked.store(false);
+        return true;
+    }
+    std::getline(in, g_appLockHash);
+    const int validHash = g_appLockHash.empty() ||
+        g_appLockHash.size() >= crypto_pwhash_STRBYTES
+        ? -1
+        : crypto_pwhash_str_needs_rehash(g_appLockHash.c_str(),
+                                         crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                                         crypto_pwhash_MEMLIMIT_INTERACTIVE);
+    if (validHash < 0) {
+        g_appLockConfigError = true;
+        g_appLocked.store(true);
+        printf("[security] app lock configuration is invalid; staying locked\n");
+        fflush(stdout);
+        return false;
+    }
+    g_appLockEnabled.store(true);
+    g_appLocked.store(true);
+    return true;
+}
+
+static bool verifyAppPassword(std::string password) {
+    const bool valid = !g_appLockConfigError && g_appLockEnabled.load() &&
+        !password.empty() &&
+        crypto_pwhash_str_verify(g_appLockHash.c_str(), password.c_str(),
+                                 password.size()) == 0;
+    if (!password.empty()) sodium_memzero(password.data(), password.size());
+    return valid;
+}
+
+static void sendAppLockState() {
+    const std::string status = std::string("{\"type\":\"appLockState\",\"enabled\":") +
+        (g_appLockEnabled.load() ? "true" : "false") +
+        ",\"locked\":" + (g_appLocked.load() ? "true" : "false") +
+        ",\"configError\":" + (g_appLockConfigError ? "true}" : "false}");
+    g_bridge.sendToJs(status);
+}
+
+static bool persistChatHistory(const std::string& json) {
+    static constexpr char magic[] = "LANCHAT_HISTORY_DPAPI_1\n";
+    if (json.size() > std::numeric_limits<DWORD>::max() || g_appLocked.load()) return false;
+    std::lock_guard<std::mutex> lock(g_historyPersistMutex);
+    DATA_BLOB input{};
+    input.cbData = static_cast<DWORD>(json.size());
+    input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(json.data()));
+    DATA_BLOB encrypted{};
+    if (!CryptProtectData(&input, L"LANChat chat history", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) {
+        printf("[history] CryptProtectData failed: %lu\n", GetLastError());
+        fflush(stdout);
+        return false;
+    }
+
+    const auto path = chatHistoryPath();
+    auto temporaryPath = path;
+    temporaryPath += L".tmp";
+    std::ofstream out(temporaryPath, std::ios::binary | std::ios::trunc);
+    bool written = false;
+    if (out) {
+        out.write(magic, sizeof(magic) - 1);
+        out.write(reinterpret_cast<const char*>(encrypted.pbData),
+                  static_cast<std::streamsize>(encrypted.cbData));
+        out.flush();
+        written = static_cast<bool>(out);
+        out.close();
+    }
+    LocalFree(encrypted.pbData);
+    if (!written || !MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporaryPath.c_str());
+        printf("[history] encrypted chat history could not be saved\n");
+        fflush(stdout);
+        return false;
+    }
+    return true;
+}
+
+static void sendChatHistory() {
+    static constexpr char magic[] = "LANCHAT_HISTORY_DPAPI_1\n";
+    if (g_appLocked.load()) return;
+    const auto path = chatHistoryPath();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::error_code error;
+        if (std::filesystem::exists(path, error) || error) {
+            g_bridge.sendToJs("{\"type\":\"chatHistoryLoadFailed\"}");
+        } else {
+            g_bridge.sendToJs("{\"type\":\"chatHistory\",\"data\":\"\"}");
+        }
+        return;
+    }
+    std::error_code fileError;
+    const auto fileSize = std::filesystem::file_size(path, fileError);
+    if (fileError || fileSize > static_cast<uint64_t>(std::numeric_limits<DWORD>::max()) +
+                                  (sizeof(magic) - 1)) {
+        g_bridge.sendToJs("{\"type\":\"chatHistoryLoadFailed\"}");
+        return;
+    }
+    std::string file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t headerSize = sizeof(magic) - 1;
+    if (file.size() <= headerSize ||
+        file.compare(0, headerSize, magic) != 0) {
+        g_bridge.sendToJs("{\"type\":\"chatHistoryLoadFailed\"}");
+        return;
+    }
+    DATA_BLOB encrypted{};
+    encrypted.cbData = static_cast<DWORD>(file.size() - headerSize);
+    encrypted.pbData = reinterpret_cast<BYTE*>(file.data() + headerSize);
+    DATA_BLOB plain{};
+    if (!CryptUnprotectData(&encrypted, nullptr, nullptr, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
+        if (plain.pbData) LocalFree(plain.pbData);
+        printf("[history] CryptUnprotectData failed: %lu\n", GetLastError());
+        fflush(stdout);
+        g_bridge.sendToJs("{\"type\":\"chatHistoryLoadFailed\"}");
+        return;
+    }
+    const std::string json(reinterpret_cast<const char*>(plain.pbData), plain.cbData);
+    SecureZeroMemory(plain.pbData, plain.cbData);
+    LocalFree(plain.pbData);
+    g_bridge.sendToJs("{\"type\":\"chatHistory\",\"data\":\"" + jsonEscape(json) + "\"}");
+}
+
+static bool startNetworking() {
+    if (g_appLocked.load() || g_appLockConfigError) return false;
+    bool expected = false;
+    if (!g_networkStarted.compare_exchange_strong(expected, true)) return true;
+
+    constexpr int tcpPort = 45679;
+    g_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (g_listenSock == INVALID_SOCKET) {
+        g_networkStarted.store(false);
+        printf("[net] socket failed: %d\n", WSAGetLastError());
+        fflush(stdout);
+        return false;
+    }
+    int option = 1;
+    setsockopt(g_listenSock, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&option), sizeof(option));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(static_cast<u_short>(tcpPort));
+    if (bind(g_listenSock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
+        listen(g_listenSock, SOMAXCONN) == SOCKET_ERROR) {
+        printf("[net] bind/listen %d failed: %d\n", tcpPort, WSAGetLastError());
+        fflush(stdout);
+        closesocket(g_listenSock);
+        g_listenSock = INVALID_SOCKET;
+        g_networkStarted.store(false);
+        return false;
+    }
+    discovery_ns::set_name(g_displayName);
+    discovery_ns::start(tcpPort);
+    discovery_ns::set_listening(true);
+    g_acceptThread = std::thread([] {
+        while (g_running.load()) {
+            sockaddr_in peer{};
+            int peerLength = sizeof(peer);
+            SOCKET socket = accept(g_listenSock,
+                                   reinterpret_cast<sockaddr*>(&peer), &peerLength);
+            if (socket == INVALID_SOCKET) {
+                if (!g_running.load()) break;
+                Sleep(50);
+                continue;
+            }
+            char ip[64]{};
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            printf("[accept] %s\n", ip);
+            fflush(stdout);
+            crypto_ns::SessionKeys keys;
+            if (!doHandshake(socket, true, keys)) {
+                printf("[handshake] incoming session from %s failed\n", ip);
+                fflush(stdout);
+                closesocket(socket);
+                continue;
+            }
+            registerSession(socket, ip, keys);
+            pushStateToJs();
+        }
+    });
+    printf("[net] TCP listening on %d\n", tcpPort);
+    fflush(stdout);
+    return true;
+}
+
+// ---------- 主函数（启动器） ----------
+static int runApplication() {
+    if (GetConsoleWindow()) SetConsoleOutputCP(CP_UTF8);
+
+    if (!crypto_ns::init()) { printf("[crypto] sodium_init failed\n"); return 1; }
+    loadAppLock();
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { printf("[net] WSAStartup failed\n"); return 1; }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    loadGroups();
+    loadNotificationPreference();
+
+    // 窗口 + WebView
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"LanChatWindow";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    RegisterClassW(&wc);
+
+    g_hwnd = CreateWindowW(L"LanChatWindow", L"LAN Chat",
+                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                           1100, 720, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!g_hwnd) { printf("[main] CreateWindow failed\n"); return 1; }
+    ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+
+    std::wstring userData = getExeDirW() + L"\\webview_data";
+    std::wstring webRoot = getExeDirW() + L"\\web";
+    std::wstring url = L"file:///"+getExeDirW()+L"/web/index.html";
+    printf("[main] loading %ls\n", url.c_str());
+    fflush(stdout);
+
+    g_bridge.onMessage = handleJsMessage;
+    if (!g_bridge.init(g_hwnd, userData, url, webRoot)) {
+        printf("[main] WebView2 init failed\n");
+        return 1;
+    }
+    prepareDesktopToast();
+
+    std::unordered_map<std::string, ULONGLONG> lastTry;
+    ULONGLONG lastScan = 0;
+    ULONGLONG lastFileOfferCleanup = 0;
+
+    while (g_running.load()) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        ULONGLONG now = GetTickCount64();
+        if (now - lastFileOfferCleanup >= 1000) {
+            lastFileOfferCleanup = now;
+            expireFileOffers(now);
+        }
+        if (g_networkStarted.load() && now - lastScan >= 1000) {
+            lastScan = now;
+            auto devices = discovery_ns::get_devices();
+            for (const auto& d : devices) {
+                auto it = lastTry.find(d.id);
+                if (it != lastTry.end() && now - it->second < 5000) continue;
+
+                bool alreadyConnected = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_peersMutex);
+                    for (const auto& kv : g_peers) {
+                        if (kv.second == d.ip) { alreadyConnected = true; break; }
+                    }
+                }
+                if (alreadyConnected) continue;
+                lastTry[d.id] = now;
+
+                printf("[discovery] new device %s (%s:%d)\n",
+                       d.name.c_str(), d.ip.c_str(), d.port);
+                fflush(stdout);
+
+                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s == INVALID_SOCKET) {
+                    printf("[connect] socket for %s failed: %d\n", d.ip.c_str(), WSAGetLastError());
+                    fflush(stdout);
+                    continue;
+                }
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(static_cast<u_short>(d.port));
+                inet_pton(AF_INET, d.ip.c_str(), &dst.sin_addr);
+
+                if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
+                    printf("[connect] %s:%d ok\n", d.ip.c_str(), d.port);
+                    fflush(stdout);
+                    crypto_ns::SessionKeys keys;
+                    if (!doHandshake(s, /*isServer=*/false, keys)) {
+                        printf("[handshake] outgoing session to %s failed\n", d.ip.c_str());
+                        fflush(stdout);
+                        closesocket(s);
+                        continue;
+                    }
+                    registerSession(s, d.ip, keys);
+                    pushStateToJs();
+                } else {
+                    printf("[connect] %s:%d failed: %d\n",
+                           d.ip.c_str(), d.port, WSAGetLastError());
+                    fflush(stdout);
+                    closesocket(s);
+                }
+            }
+            pushStateToJs();
+        }
+
+        Sleep(16);
+    }
+
+    g_running.store(false);
+    if (g_networkStarted.exchange(false)) {
+        discovery_ns::set_listening(false);
+        discovery_ns::stop();
+    }
+    if (g_listenSock != INVALID_SOCKET) {
+        shutdown(g_listenSock, SD_BOTH);
+        closesocket(g_listenSock);
+        g_listenSock = INVALID_SOCKET;
+    }
+    if (g_acceptThread.joinable()) g_acceptThread.join();
+    if (g_toastController) {
+        g_toastController->Close();
+        g_toastController->Release();
+        g_toastController = nullptr;
+    }
+    if (g_toastWebView) {
+        g_toastWebView->Release();
+        g_toastWebView = nullptr;
+    }
+    if (g_toastEnvironment) {
+        g_toastEnvironment->Release();
+        g_toastEnvironment = nullptr;
+    }
+    CoUninitialize();
+    WSACleanup();
+    return 0;
+}
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    return runApplication();
+}

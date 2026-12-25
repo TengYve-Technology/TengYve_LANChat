@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LAN Chat</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module">
+    function startApp() {
+      const script = document.createElement("script");
+      script.src = "app.js";
+      script.onerror = () => console.error("Could not load the LAN Chat application script");
+      document.body.appendChild(script);
+    }
+
+    function replaceWithNativeSelects() {
+      for (const component of document.querySelectorAll("md-outlined-select")) {
+        const select = document.createElement("select");
+        select.id = component.id;
+        select.className = "dialog-input md3-select-fallback";
+        select.setAttribute("aria-label", component.getAttribute("label") || "");
+        for (const option of component.querySelectorAll("md-select-option")) {
+          const nativeOption = document.createElement("option");
+          nativeOption.value = option.value;
+          nativeOption.textContent =
+            option.querySelector('[slot="headline"]')?.textContent.trim() || "";
+          select.appendChild(nativeOption);
+        }
+        component.replaceWith(select);
+      }
+    }
+
+    try {
+      const materialUrl = new URLSearchParams(location.search).get("materialHost") === "1"
+        ? "https://lanchat-assets.local/vendor/material-web.js"
+        : "./vendor/material-web.js";
+      await import(materialUrl);
+      await customElements.whenDefined("md-outlined-select");
+    } catch (error) {
+      console.error("Material Web failed to initialize; using native select fallback:", error);
+      replaceWithNativeSelects();
+    }
+    startApp();
+  </script>
+</head>
+<body>
+  <div class="app">
+
+    <!-- Top App Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <svg class="app-icon" width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/>
+        </svg>
+        <span class="title">LAN Chat</span>
+      </div>
+      <div class="topbar-right">
+        <span class="me-chip" id="me" title=""></span>
+        <button class="tonal-mini" id="btn-new-group" title="创建群聊">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/>
+          </svg>
+          新群
+        </button>
+        <button class="icon-plain" id="btn-refresh-peers" title="刷新在线设备">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
+          </svg>
+        </button>
+        <button class="icon-plain" id="btn-settings" title="设置">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main -->
+    <div class="main">
+
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <div class="side-section">
+          <div class="section-header">会话</div>
+          <div class="list" id="chats"></div>
+        </div>
+
+        <div class="side-section">
+          <div class="section-header">未决邀请</div>
+          <div class="list" id="invites"></div>
+        </div>
+      </aside>
+
+      <!-- Chat -->
+      <section class="chat">
+        <div class="chat-header">
+          <div class="chat-title-wrap">
+            <div class="chat-header-text" id="chat-header">选择一个会话</div>
+            <div class="chat-sub" id="chat-sub"></div>
+          </div>
+          <button class="tonal-mini" id="btn-group-manage" hidden>群管理</button>
+        </div>
+        <div class="messages" id="messages"></div>
+        <div class="composer">
+          <div class="composer-input">
+            <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+          </div>
+          <input id="file-input" type="file" hidden>
+          <button class="icon-plain attach-button" id="btn-attach" title="发送文件" disabled>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M16.5 6.5 8.7 14.3a2.1 2.1 0 0 0 3 3l8-8a4.2 4.2 0 0 0-5.9-5.9l-8.3 8.3a6.3 6.3 0 0 0 8.9 8.9l6.2-6.2-1.4-1.4-6.2 6.2a4.3 4.3 0 0 1-6.1-6.1l8.3-8.3a2.2 2.2 0 0 1 3.1 3.1l-8 8a.1.1 0 0 1-.2-.2l7.8-7.8z"/>
+            </svg>
+          </button>
+          <button class="send-fab" id="send" title="发送">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+            </svg>
+          </button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 创建群聊 -->
+  <dialog id="dialog-create-group">
+    <h3 class="dialog-title">创建群聊</h3>
+    <div class="dialog-content">
+      <label class="settings-label" for="group-name">群名称</label>
+      <input class="dialog-input" id="group-name" type="text" maxlength="64" placeholder="例如：项目讨论组">
+      <div class="helper-text">选择要邀请的当前在线设备</div>
+      <div class="peer-checklist" id="group-peer-list"></div>
+      <div class="dialog-actions">
+        <button class="text-btn" id="btn-group-cancel">取消</button>
+        <button class="filled-btn" id="btn-group-ok">创建并邀请</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 群聊管理 -->
+  <dialog id="dialog-manage-group">
+    <h3 class="dialog-title">群聊管理</h3>
+    <div class="dialog-content">
+      <label class="settings-label" for="manage-group-name">群名称</label>
+      <input class="dialog-input" id="manage-group-name" type="text" maxlength="64">
+      <div class="helper-text" id="manage-group-role"></div>
+      <div class="settings-label">群成员</div>
+      <div class="peer-checklist" id="manage-group-members"></div>
+      <div class="helper-text" id="manage-group-invite-label">邀请在线设备</div>
+      <div class="peer-checklist" id="manage-group-invitees"></div>
+      <div class="dialog-actions group-manage-actions">
+        <button class="text-btn danger-btn" id="btn-group-leave"></button>
+        <button class="text-btn" id="btn-manage-cancel">关闭</button>
+        <button class="tonal-mini" id="btn-manage-rename">保存名称</button>
+        <button class="filled-btn" id="btn-manage-invite">邀请成员</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 群聊邀请 -->
+  <dialog id="dialog-invite">
+    <h3 class="dialog-title">群聊邀请</h3>
+    <div class="dialog-content">
+      <div class="invite-text" id="invite-text"></div>
+      <div class="dialog-actions">
+        <button class="text-btn" id="btn-invite-reject">拒绝</button>
+        <button class="filled-btn" id="btn-invite-accept">同意</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 设置 -->
+  <dialog id="dialog-settings">
+    <h3 class="dialog-title">设置</h3>
+    <div class="dialog-content">
+      <label class="settings-label" for="settings-name">显示名称</label>
+      <input class="dialog-input" id="settings-name" type="text" maxlength="64">
+      <div class="settings-row">
+        <span class="settings-hint">名称会通过 UDP 广播给局域网内设备</span>
+        <button class="text-btn" id="btn-reset-name">恢复默认名</button>
+      </div>
+      <label class="settings-label">本机 IP 地址</label>
+      <div class="ip-box" id="settings-device-ip"></div>
+      <div class="settings-hint">发现端口 11454 · 聊天端口 45679</div>
+      <label class="notification-setting">
+        <input id="setting-desktop-notifications" type="checkbox">
+        <span>桌面新消息提醒</span>
+      </label>
+      <div class="settings-hint">每 3.5 秒最多提醒一次，连续消息会合并；可选择屏幕六个位置。</div>
+      <label class="settings-label" for="setting-notification-position">通知弹出位置</label>
+      <md-outlined-select id="setting-notification-position" label="通知弹出位置">
+        <md-select-option value="top-left"><span slot="headline">左上角</span></md-select-option>
+        <md-select-option value="top-center"><span slot="headline">顶部居中</span></md-select-option>
+        <md-select-option value="top-right"><span slot="headline">右上角</span></md-select-option>
+        <md-select-option value="bottom-left"><span slot="headline">左下角</span></md-select-option>
+        <md-select-option value="bottom-center"><span slot="headline">底部居中</span></md-select-option>
+        <md-select-option value="bottom-right"><span slot="headline">右下角</span></md-select-option>
+      </md-outlined-select>
+      <label class="settings-label" for="setting-theme">外观</label>
+      <md-outlined-select id="setting-theme" label="外观">
+        <md-select-option value="system"><span slot="headline">跟随系统</span></md-select-option>
+        <md-select-option value="light"><span slot="headline">浅色</span></md-select-option>
+        <md-select-option value="dark"><span slot="headline">深色</span></md-select-option>
+      </md-outlined-select>
+      <label class="settings-label">主题颜色</label>
+      <div class="accent-choices" id="accent-choices" role="radiogroup" aria-label="主题颜色">
+        <button class="accent-choice" type="button" role="radio" aria-label="紫罗兰" aria-checked="true" data-accent="purple"><span></span></button>
+        <button class="accent-choice" type="button" role="radio" aria-label="海蓝" aria-checked="false" data-accent="blue"><span></span></button>
+        <button class="accent-choice" type="button" role="radio" aria-label="青绿" aria-checked="false" data-accent="teal"><span></span></button>
+        <button class="accent-choice" type="button" role="radio" aria-label="玫瑰" aria-checked="false" data-accent="rose"><span></span></button>
+      </div>
+      <label class="settings-label" for="setting-animation-speed">界面动画速度</label>
+      <div class="animation-speed-setting">
+        <input id="setting-animation-speed" type="range" min="50" max="200" step="10">
+        <output id="setting-animation-speed-value" for="setting-animation-speed">1.0×</output>
+      </div>
+      <div class="settings-hint">调整应用内界面动效；不影响首次开场演示。</div>
+      <button class="tonal-mini full-width" id="btn-intro-preview" type="button">预览开场动画</button>
+      <label class="settings-label" for="setting-chat-size">聊天文字大小</label>
+      <div class="font-size-setting">
+        <input id="setting-chat-size" type="range" min="14" max="22" step="1">
+        <output id="setting-chat-size-value" for="setting-chat-size">16 px</output>
+      </div>
+      <button class="tonal-mini full-width" id="btn-export-history">导出聊天记录为 TXT</button>
+      <div class="settings-hint">聊天记录持续保存在本机，并使用 Windows 用户数据保护加密；不设记录条数上限。</div>
+      <label class="notification-setting">
+        <input id="setting-app-lock" type="checkbox">
+        <span>每次启动时要求输入密码</span>
+      </label>
+      <div class="settings-hint">启用后，解锁前不会启动网络发现、收发消息或显示通知。</div>
+      <div id="app-lock-fields" class="app-lock-fields">
+        <label class="settings-label" for="setting-app-lock-current">当前密码（修改或关闭时填写）</label>
+        <input class="dialog-input" id="setting-app-lock-current" type="password" autocomplete="current-password">
+        <label class="settings-label" for="setting-app-lock-password">新密码（至少 6 位；留空表示不修改）</label>
+        <input class="dialog-input" id="setting-app-lock-password" type="password" autocomplete="new-password">
+        <label class="settings-label" for="setting-app-lock-confirm">确认新密码</label>
+        <input class="dialog-input" id="setting-app-lock-confirm" type="password" autocomplete="new-password">
+      </div>
+
+      <details class="about-box" id="about-box">
+        <summary class="about-summary">关于</summary>
+        <pre class="about-content" id="about-content">Powered by _Fjc_(Github:FJC-2013XH)&GPT 6 Luna.Make sure human contributions outweigh AI contributions<pre>
+      </details>
+
+      <div class="dialog-actions">
+        <button class="text-btn" id="btn-settings-cancel">取消</button>
+        <button class="filled-btn" id="btn-settings-save">保存</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dialog-confirm">
+    <h3 class="dialog-title" id="confirm-title"></h3>
+    <div class="dialog-content">
+      <div class="confirm-message" id="confirm-message"></div>
+      <div class="dialog-actions">
+        <button class="text-btn" id="btn-confirm-cancel">取消</button>
+        <button class="filled-btn danger-filled-btn" id="btn-confirm-ok">确认</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="lock-screen" id="lock-screen" hidden>
+    <form class="lock-card" id="lock-form">
+      <svg class="lock-icon" width="32" height="32" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M18 8h-1V6a5 5 0 0 0-10 0v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2ZM9 6a3 3 0 0 1 6 0v2H9Zm3 12a2 2 0 1 1 0-4 2 2 0 0 1 0 4Z"/>
+      </svg>
+      <h1>LAN Chat 已锁定</h1>
+      <p>输入应用密码以解锁。解锁前网络和通知均保持关闭。</p>
+      <input class="dialog-input" id="unlock-password" type="password" autocomplete="current-password" placeholder="应用密码" required>
+      <div class="lock-error" id="lock-error" role="status"></div>
+      <button class="filled-btn" id="btn-unlock" type="submit">解锁</button>
+    </form>
+  </div>
+
+  <section class="intro-overlay" id="first-run-intro" data-scene="opening"
+    aria-labelledby="intro-title" aria-describedby="intro-description"
+    aria-modal="true" role="dialog" tabindex="-1" hidden>
+    <div class="cinematic-scene cinematic-identity">
+      <div class="identity-lockup">
+        <span class="identity-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="currentColor">
+            <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2Z"/>
+          </svg>
+        </span>
+        <h1 id="intro-title">TengYve <span>LAN Chat</span></h1>
+      </div>
+    </div>
+
+    <div class="cinematic-scene cinematic-security">
+      <div class="security-content">
+        <div class="cinematic-eyebrow">安全，从连接开始</div>
+        <h2>加密<span>，是核心。</span></h2>
+        <p class="security-intro">保护，始终存在。</p>
+        <div class="security-grid">
+          <article class="security-card">
+            <span class="security-index">01 · 会话密钥</span>
+            <strong>X25519</strong>
+            <span>libsodium</span>
+          </article>
+          <article class="security-card">
+            <span class="security-index">02 · 消息加密</span>
+            <strong>ChaCha20-Poly1305</strong>
+            <span>IETF AEAD</span>
+          </article>
+          <article class="security-card">
+            <span class="security-index">03 · 应用锁</span>
+            <strong>Argon2id</strong>
+            <span>启用应用锁时，用于密码哈希校验</span>
+          </article>
+          <article class="security-card">
+            <span class="security-index">04 · 本机记录</span>
+            <strong>Windows DPAPI</strong>
+            <span>聊天记录加密保存于当前 Windows 用户</span>
+          </article>
+        </div>
+      </div>
+    </div>
+
+    <div class="cinematic-scene cinematic-features">
+      <div class="features-content">
+        <h2>身边的设备，<span>自在沟通。</span></h2>
+        <div class="cinematic-feature-grid">
+          <article class="cinema-feature">
+            <span class="cinema-feature-icon">01</span>
+            <div><strong>自动发现</strong><span>UDP 发现局域网内在线设备</span></div>
+          </article>
+          <article class="cinema-feature">
+            <span class="cinema-feature-icon">02</span>
+            <div><strong>私聊与群聊</strong><span>一对一交流，也能一起讨论</span></div>
+          </article>
+          <article class="cinema-feature">
+            <span class="cinema-feature-icon">03</span>
+            <div><strong>分享文件</strong><span>进度清楚</span></div>
+          </article>
+          <article class="cinema-feature">
+            <span class="cinema-feature-icon">04</span>
+            <div><strong>主题与动效</strong><span>自定义界面配色和动画速度</span></div>
+          </article>
+          <article class="cinema-feature">
+            <span class="cinema-feature-icon">05</span>
+            <div><strong>持续保存</strong><span>加密历史记录</span></div>
+          </article>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" popover="manual"></div>
+
+</body>
+</html>

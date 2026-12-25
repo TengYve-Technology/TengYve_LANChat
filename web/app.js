@@ -1,0 +1,1685 @@
+const $ = id => document.getElementById(id);
+
+const state = {
+  localIps: [],
+  displayName: "",
+  online: [],
+  groups: [],
+  pendingInvites: [],
+  currentChat: null,
+  messages: {},
+  unread: {},
+  failedInvites: {},
+  sidebarOrder: [],
+  animatedMessageIds: new Set(),
+};
+const MAX_IMAGE_PREVIEW_BYTES = 32 * 1024 * 1024;
+const previewableImageTypes = new Set([
+  "image/apng", "image/avif", "image/bmp", "image/gif", "image/jpeg",
+  "image/png", "image/webp",
+]);
+
+let wv = null;
+let localIpRefreshTimer = null;
+let profileInitialized = false;
+let nativeUnlocked = false;
+let appUnlocked = false;
+let appLockEnabled = false;
+let chatHistoryReady = false;
+let chatHistoryReadFailed = false;
+let legacyHistoryPending = false;
+let nativeStateLoaded = false;
+let firstRunIntroQueued = false;
+let lockScreenRequired = false;
+let introAnimationTimer = null;
+let introRunToken = 0;
+let lastRenderedChatKey = null;
+let hasRenderedChat = false;
+let desktopNotificationsEnabled = localStorage.getItem("lanchat.desktopNotifications") !== "false";
+let notificationPosition = localStorage.getItem("lanchat.notificationPosition") || "top-right";
+if (!["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].includes(notificationPosition)) {
+  notificationPosition = "top-right";
+}
+let chatFontSize = Math.max(14, Math.min(22, Number(localStorage.getItem("lanchat.chatFontSize")) || 16));
+let animationSpeed = Number(localStorage.getItem("lanchat.animationSpeed")) || 100;
+if (!Number.isFinite(animationSpeed)) animationSpeed = 100;
+animationSpeed = Math.max(50, Math.min(200, animationSpeed));
+let accentColor = localStorage.getItem("lanchat.accentColor") || "purple";
+if (!["purple", "blue", "teal", "rose"].includes(accentColor)) accentColor = "purple";
+let themePreference = localStorage.getItem("lanchat.theme") || "system";
+if (!["system", "light", "dark"].includes(themePreference)) themePreference = "system";
+let settingsThemeOriginal = themePreference;
+const systemDarkMode = window.matchMedia("(prefers-color-scheme: dark)");
+
+function post(obj) {
+  if (!wv) return;
+  if (!appUnlocked && !["ready", "unlockApp", "historyReady"].includes(obj.type)) return;
+  wv.postMessage(obj);
+}
+
+function applyTheme() {
+  const root = document.documentElement;
+  if (themePreference === "system") root.removeAttribute("data-theme");
+  else root.dataset.theme = themePreference;
+  root.style.setProperty("--chat-font-size", `${chatFontSize}px`);
+  applyAccentColor();
+  applyAnimationSpeed();
+}
+
+const accentPalettes = {
+  purple: {
+    light: ["#6750a4", "#ffffff", "#eaddff", "#21005d", "#625b71", "#ffffff", "#e8def8", "#1d192b", "#7d5260", "#ffffff", "#ffd8e4", "#31111d"],
+    dark: ["#d0bcff", "#381e72", "#4f378b", "#eaddff", "#ccc2dc", "#332d41", "#4a4458", "#e8def8", "#efb8c8", "#492532", "#633b48", "#ffd8e4"],
+  },
+  blue: {
+    light: ["#005ac1", "#ffffff", "#d8e2ff", "#001a41", "#565e71", "#ffffff", "#dce2f9", "#131b2c", "#715573", "#ffffff", "#f8d8f6", "#29132d"],
+    dark: ["#adc6ff", "#002f65", "#00458b", "#d8e2ff", "#c0c6dc", "#292e3f", "#41475a", "#dce2f9", "#debce0", "#402843", "#583e5b", "#f8d8f6"],
+  },
+  teal: {
+    light: ["#006a60", "#ffffff", "#75f8e5", "#00201c", "#4a635f", "#ffffff", "#cde8e1", "#06201c", "#4b607c", "#ffffff", "#d3e4ff", "#061c35"],
+    dark: ["#53dbc8", "#003731", "#005047", "#75f8e5", "#b1ccc5", "#1c3531", "#334b46", "#cde8e1", "#b4c7e9", "#1f314b", "#364863", "#d3e4ff"],
+  },
+  rose: {
+    light: ["#ba1a45", "#ffffff", "#ffd9df", "#400010", "#76565d", "#ffffff", "#f4dde1", "#2b151a", "#815343", "#ffffff", "#ffdccb", "#311306"],
+    dark: ["#ffb2bd", "#67001d", "#8f1132", "#ffd9df", "#e6bdc5", "#43292e", "#5c3f45", "#ffd9df", "#f2bfa6", "#492a1d", "#623f2f", "#ffdccb"],
+  },
+};
+
+const accentColorTokens = [
+  "primary", "on-primary", "primary-container", "on-primary-container",
+  "secondary", "on-secondary", "secondary-container", "on-secondary-container",
+  "tertiary", "on-tertiary", "tertiary-container", "on-tertiary-container",
+];
+
+function applyAccentColor() {
+  const dark = themePreference === "dark" ||
+    (themePreference === "system" && systemDarkMode.matches);
+  const palette = accentPalettes[accentColor][dark ? "dark" : "light"];
+  const root = document.documentElement;
+  accentColorTokens.forEach((token, index) => {
+    root.style.setProperty(`--md-sys-color-${token}`, palette[index]);
+  });
+  const surfaceContainers = dark
+    ? {
+        "surface-container-lowest": ["#0f0d13", 96],
+        "surface-container-low": ["#1d1b20", 94],
+        "surface-container": ["#211f26", 92],
+        "surface-container-high": ["#2b2930", 89],
+        "surface-container-highest": ["#36343b", 86],
+      }
+    : {
+        "surface-container-lowest": ["#ffffff", 98],
+        "surface-container-low": ["#f7f2fa", 96],
+        "surface-container": ["#f3edf7", 93],
+        "surface-container-high": ["#ece6f0", 90],
+        "surface-container-highest": ["#e6e0e9", 87],
+      };
+  for (const [token, [surface, basePercent]] of Object.entries(surfaceContainers)) {
+    root.style.setProperty(
+      `--md-sys-color-${token}`,
+      `color-mix(in srgb, ${surface} ${basePercent}%, ${palette[0]} ${100 - basePercent}%)`
+    );
+  }
+  root.style.setProperty(
+    "--md-sys-color-surface-variant",
+    `color-mix(in srgb, ${dark ? "#49454f" : "#e7e0ec"} 82%, ${palette[0]} 18%)`
+  );
+  root.style.setProperty(
+    "--md-sys-color-outline-variant",
+    `color-mix(in srgb, ${dark ? "#49454f" : "#cac4d0"} 80%, ${palette[0]} 20%)`
+  );
+  for (const choice of document.querySelectorAll(".accent-choice")) {
+    const selected = choice.dataset.accent === accentColor;
+    choice.setAttribute("aria-checked", String(selected));
+    choice.classList.toggle("selected", selected);
+  }
+}
+
+function applyAnimationSpeed() {
+  const durationScale = 100 / animationSpeed;
+  const root = document.documentElement;
+  root.style.setProperty("--md-sys-motion-duration-short", `${200 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-medium", `${300 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-short1", `${50 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-short2", `${100 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-short3", `${150 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-short4", `${200 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-medium1", `${250 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-medium2", `${300 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-medium3", `${350 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-medium4", `${400 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-long1", `${450 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-long2", `${500 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-long3", `${550 * durationScale}ms`);
+  root.style.setProperty("--md-sys-motion-duration-long4", `${600 * durationScale}ms`);
+  root.style.setProperty("--app-motion-message-duration", `${260 * durationScale}ms`);
+  root.style.setProperty("--app-motion-toast-close-duration", `${260 * durationScale}ms`);
+  $("setting-animation-speed").value = String(animationSpeed);
+  $("setting-animation-speed-value").value = `${(animationSpeed / 100).toFixed(1)}×`;
+  $("setting-animation-speed-value").textContent = `${(animationSpeed / 100).toFixed(1)}×`;
+}
+
+function syncNotificationTheme() {
+  const theme = themePreference === "system"
+    ? (systemDarkMode.matches ? "dark" : "light")
+    : themePreference;
+  post({ type: "setNotificationTheme", theme });
+}
+
+systemDarkMode.addEventListener("change", () => {
+  if (themePreference === "system") {
+    applyTheme();
+    syncNotificationTheme();
+  }
+});
+
+function setChatFontSize(value) {
+  chatFontSize = Math.max(14, Math.min(22, Number(value) || 16));
+  localStorage.setItem("lanchat.chatFontSize", String(chatFontSize));
+  document.documentElement.style.setProperty("--chat-font-size", `${chatFontSize}px`);
+  $("setting-chat-size-value").value = `${chatFontSize} px`;
+  $("setting-chat-size-value").textContent = `${chatFontSize} px`;
+}
+
+applyTheme();
+
+function refreshLocalIpsUntilLoaded() {
+  localIpRefreshTimer = null;
+  if (state.localIps.length) return;
+  post({ type: "getState" });
+  if (!state.localIps.length) {
+    localIpRefreshTimer = setTimeout(refreshLocalIpsUntilLoaded, 1000);
+  }
+}
+
+function chatKey(c) { return c ? c.type + ":" + c.id : null; }
+function currentMessages() {
+  const k = chatKey(state.currentChat);
+  return k ? (state.messages[k] || []) : [];
+}
+function escapeHtml(s) {
+  return (s || "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+function formatFileSize(bytes) {
+  if (!bytes) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+function isPreviewableImage(name, mimeType = "") {
+  const type = (mimeType || "").toLowerCase();
+  if (type.startsWith("image/")) return previewableImageTypes.has(type);
+  return /\.(apng|avif|bmp|gif|jpe?g|png|webp)$/i.test(name || "");
+}
+function localFileUrl(path) {
+  const normalized = String(path || "").replace(/\\/g, "/");
+  const drivePath = /^([a-z]:)\/(.*)$/i.exec(normalized);
+  if (!drivePath) return "";
+  const pathSegments = drivePath[2].split("/").map(encodeURIComponent);
+  return `file:///${drivePath[1]}/${pathSegments.join("/")}`;
+}
+function imageSourceForMessage(message) {
+  if ((Number(message.size) || 0) > MAX_IMAGE_PREVIEW_BYTES ||
+      !isPreviewableImage(message.name, message.mimeType)) return "";
+  return message.previewData || localFileUrl(message.savedPath);
+}
+async function createImageThumbnail(file) {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 240 / bitmap.width, 150 / bitmap.height);
+    let width = Math.max(1, Math.round(bitmap.width * scale));
+    let height = Math.max(1, Math.round(bitmap.height * scale));
+    for (const quality of [0.78, 0.66, 0.54, 0.42, 0.3]) {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Could not create a thumbnail canvas");
+      context.drawImage(bitmap, 0, 0, width, height);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/webp", quality));
+      if (!blob) throw new Error("Browser could not encode the image thumbnail");
+      if (blob.size <= 11 * 1024) {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error || new Error("Could not read the thumbnail"));
+          reader.readAsDataURL(blob);
+        });
+        if (typeof dataUrl === "string" && dataUrl.length <= 16 * 1024) return dataUrl;
+      }
+      width = Math.max(1, Math.round(width * 0.8));
+      height = Math.max(1, Math.round(height * 0.8));
+    }
+    return "";
+  } finally {
+    bitmap.close();
+  }
+}
+function initials(name) {
+  const s = (name || "?").trim();
+  return s ? s.slice(0, 2).toUpperCase() : "?";
+}
+
+let toastTimer = null;
+let toastCloseTimer = null;
+const pendingPrivateMessages = new Map();
+const pendingMessageRetractions = new Set();
+const toastElement = $("toast");
+function placeToastInDialog(dialog) {
+  if (toastElement.matches(":popover-open")) toastElement.hidePopover();
+  toastElement.removeAttribute("popover");
+  toastElement.classList.add("in-dialog");
+  dialog.appendChild(toastElement);
+}
+function placeToastOnPage() {
+  if (toastElement.parentElement !== document.body) {
+    toastElement.classList.remove("in-dialog");
+    toastElement.setAttribute("popover", "manual");
+    document.body.appendChild(toastElement);
+  }
+  if (toastElement.matches(":popover-open")) toastElement.hidePopover();
+  toastElement.showPopover();
+}
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.addEventListener("close", () => {
+    if (toastElement.parentElement !== dialog) return;
+    const remainingDialog = Array.from(document.querySelectorAll("dialog[open]")).pop();
+    if (remainingDialog) placeToastInDialog(remainingDialog);
+    else if (toastElement.classList.contains("show")) placeToastOnPage();
+    else {
+      toastElement.classList.remove("in-dialog");
+      toastElement.setAttribute("popover", "manual");
+      document.body.appendChild(toastElement);
+    }
+  });
+}
+const toastDialogObserver = new MutationObserver(() => {
+  if (!toastElement.classList.contains("show")) return;
+  const openDialog = Array.from(document.querySelectorAll("dialog[open]")).pop();
+  if (openDialog && toastElement.parentElement !== openDialog) {
+    placeToastInDialog(openDialog);
+  }
+});
+for (const dialog of document.querySelectorAll("dialog")) {
+  toastDialogObserver.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+}
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  const openDialog = Array.from(document.querySelectorAll("dialog[open]")).pop();
+  if (openDialog) placeToastInDialog(openDialog);
+  else placeToastOnPage();
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  clearTimeout(toastCloseTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove("show");
+    toastCloseTimer = setTimeout(() => {
+      if (typeof el.hidePopover === "function" && el.matches(":popover-open")) el.hidePopover();
+    }, Number.parseFloat(getComputedStyle(document.documentElement)
+      .getPropertyValue("--app-motion-toast-close-duration")) || 260);
+  }, 2200);
+}
+
+function restoreChatState() {
+  const saved = localStorage.getItem("lanchat.chatState.v1");
+  if (!saved) return false;
+  try {
+    const data = JSON.parse(saved);
+    if (!data || typeof data !== "object") return false;
+    if (data.messages && typeof data.messages === "object" && !Array.isArray(data.messages)) {
+      state.messages = data.messages;
+    }
+    if (data.unread && typeof data.unread === "object" && !Array.isArray(data.unread)) {
+      state.unread = data.unread;
+    }
+    if (data.currentChat && ["peer", "group"].includes(data.currentChat.type) &&
+        typeof data.currentChat.id === "string") {
+      state.currentChat = data.currentChat;
+    }
+    return true;
+  } catch (error) {
+    console.error("Could not restore chat history:", error);
+    return false;
+  }
+}
+
+function persistChatState() {
+  if (!appUnlocked || !chatHistoryReady || chatHistoryReadFailed) return;
+  const messages = {};
+  for (const [key, chatMessages] of Object.entries(state.messages)) {
+    if (!Array.isArray(chatMessages)) continue;
+    messages[key] = chatMessages.map(message => {
+      const savedMessage = { ...message };
+      if (typeof savedMessage.text === "string" && savedMessage.text.length > 4096) {
+        savedMessage.text = savedMessage.text.slice(0, 4096);
+      }
+      return savedMessage;
+    });
+  }
+  try {
+    post({ type: "saveChatHistory", data: JSON.stringify({
+      messages,
+      unread: state.unread,
+      currentChat: state.currentChat,
+    }) });
+  } catch (error) {
+    console.error("Could not persist chat history:", error);
+    toast("聊天记录加密保存失败");
+  }
+}
+
+function defaultName() {
+  return "User-" + Math.random().toString(36).slice(2, 6);
+}
+function machineDefaultName() {
+  const localIp = state.localIps[0];
+  return localIp ? "User-" + localIp.split(".").pop() : defaultName();
+}
+function peerName(ip) {
+  if (state.localIps.includes(ip)) return state.displayName || "我";
+  const p = state.online.find(x => x.ip === ip);
+  return p ? (p.name || "匿名") : ip;
+}
+
+function updateSettingsIpBox() {
+  const box = $("settings-device-ip");
+  if (box) box.textContent = state.localIps.join("、") || "（尚未获取）";
+}
+
+function renderSidebar() {
+  const label = state.displayName || "…";
+  $("me").textContent = label;
+  $("me").title = state.localIps.join(", ");
+
+  const conversations = new Map();
+  for (const p of state.online) {
+    conversations.set("peer:" + p.ip, { type: "peer", id: p.ip, name: p.name });
+  }
+  for (const g of state.groups) {
+    conversations.set("group:" + g.groupId, {
+      type: "group",
+      id: g.groupId,
+      name: g.name,
+      owner: g.owner,
+      isOwner: g.isOwner,
+      memberCount: g.memberCount ?? (g.members ? g.members.length : 0),
+    });
+  }
+
+  for (const k of Object.keys(state.messages)) {
+    if (!Array.isArray(state.messages[k]) || state.messages[k].length === 0) continue;
+    const splitAt = k.indexOf(":");
+    if (splitAt < 0) continue;
+    const type = k.slice(0, splitAt);
+    if (!["peer", "group"].includes(type)) continue;
+    const id = k.slice(splitAt + 1);
+    if (nativeStateLoaded && type === "group" &&
+        !state.groups.some(group => group.groupId === id)) continue;
+    if (!conversations.has(k)) {
+      conversations.set(k, { type, id, name: type === "peer" ? peerName(id) : id });
+    }
+  }
+  if (state.currentChat) {
+    const k = chatKey(state.currentChat);
+    const hasHistory = Array.isArray(state.messages[k]) && state.messages[k].length > 0;
+    const isOnline = state.currentChat.type === "peer" &&
+      state.online.some(peer => peer.ip === state.currentChat.id);
+    const isGroup = state.currentChat.type === "group";
+    const isKnownGroup = isGroup &&
+      state.groups.some(group => group.groupId === state.currentChat.id);
+    if ((!nativeStateLoaded && isGroup && hasHistory) ||
+        (!isGroup && (hasHistory || isOnline)) || isKnownGroup) {
+      if (!conversations.has(k)) conversations.set(k, state.currentChat);
+    } else {
+      state.currentChat = null;
+    }
+  }
+
+  const chats = $("chats");
+  chats.innerHTML = "";
+  const sorted = Array.from(conversations.entries()).sort((a, b) => {
+    const aMessages = state.messages[a[0]] || [];
+    const bMessages = state.messages[b[0]] || [];
+    return (bMessages.length ? bMessages[bMessages.length - 1].receivedAt || 0 : 0) -
+      (aMessages.length ? aMessages[aMessages.length - 1].receivedAt || 0 : 0);
+  });
+  state.sidebarOrder = sorted.map(([key]) => key);
+  if (sorted.length === 0) {
+    chats.innerHTML = `<div class="empty-hint">暂无会话，等待设备上线或创建群聊</div>`;
+  }
+  for (const [key, chat] of sorted) {
+    const isGroup = chat.type === "group";
+    const active = chatKey(state.currentChat) === key;
+    const messages = state.messages[key] || [];
+    const lastMessage = messages[messages.length - 1];
+    const unread = state.unread[key] || 0;
+    const isOnline = isGroup || state.online.some(peer => peer.ip === chat.id);
+    const div = document.createElement("div");
+    div.className = "item" + (active ? " active" : "");
+    div.dataset.chatKey = key;
+    div.innerHTML = `
+      <div class="item-avatar">${escapeHtml(initials(chat.name))}</div>
+      <div class="item-body">
+        <div class="item-title">${isGroup ? "群聊 · " : ""}${escapeHtml(chat.name || chat.id)}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}</div>
+        <div class="chat-preview-row">
+          <div class="item-sub chat-preview">${escapeHtml(lastMessage ? (lastMessage.retracted ? "撤回了一条消息" : lastMessage.type === "file" ? `文件：${lastMessage.name}` : lastMessage.text) : isGroup ? `${chat.memberCount || 0} 人` : chat.id)}</div>
+          ${unread ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : ""}
+        </div>
+      </div>
+    `;
+    div.onclick = () => selectChat(chat);
+    chats.appendChild(div);
+  }
+
+  updateDocumentTitle();
+
+  const invites = $("invites");
+  invites.innerHTML = "";
+  if (state.pendingInvites.length === 0) {
+    invites.innerHTML = `<div class="empty-hint">暂无邀请</div>`;
+  }
+  for (const iv of state.pendingInvites) {
+    const div = document.createElement("div");
+    div.className = "invite-item";
+    div.innerHTML = `
+      <div><strong>${escapeHtml(peerName(iv.inviter))}</strong> 邀请你加入</div>
+      <div>「${escapeHtml(iv.name)}」</div>
+    `;
+    div.onclick = () => openInviteDialog(iv);
+    invites.appendChild(div);
+  }
+}
+
+function renderChat() {
+  const header = $("chat-header");
+  const sub = $("chat-sub");
+  const msgs = $("messages");
+  const nextChatKey = chatKey(state.currentChat);
+  if (hasRenderedChat && nextChatKey !== lastRenderedChatKey) {
+    playChatSwitchAnimation();
+  }
+  lastRenderedChatKey = nextChatKey;
+  hasRenderedChat = true;
+
+  if (!state.currentChat) {
+    header.textContent = "选择一个会话";
+    sub.textContent = "";
+    $("btn-group-manage").hidden = true;
+    $("btn-attach").disabled = true;
+    $("input").disabled = true;
+    $("send").disabled = true;
+    msgs.innerHTML = "";
+    return;
+  }
+
+  const isGroup = state.currentChat.type === "group";
+  const peerOnline = isGroup || state.online.some(peer => peer.ip === state.currentChat.id);
+  $("btn-group-manage").hidden = !isGroup;
+  $("btn-attach").disabled = !peerOnline;
+  $("input").disabled = !peerOnline;
+  $("send").disabled = !peerOnline;
+  $("input").placeholder = peerOnline ? "输入消息..." : "对方离线，暂时无法发送";
+  header.textContent =
+    (isGroup ? "群聊 · " : "私聊 · ") +
+    (state.currentChat.name || state.currentChat.id.slice(0, 16));
+  sub.textContent = state.currentChat.id;
+
+  msgs.innerHTML = "";
+  for (const m of currentMessages()) {
+    const div = document.createElement("div");
+    div.className = "msg" + (m.me ? " me" : "") +
+      (state.animatedMessageIds.has(m.id) ? " msg-enter" : "");
+    if (m.retracted) {
+      div.classList.add("msg-retracted");
+      div.textContent = "撤回了一条消息";
+      msgs.appendChild(div);
+      continue;
+    }
+    const meta = m.senderName || (m.me ? (state.displayName || "我") : peerName(m.from));
+    if (m.type === "file") {
+      const size = formatFileSize(m.size || 0);
+      const metaElement = document.createElement("div");
+      metaElement.className = "meta";
+      metaElement.textContent = meta;
+      div.appendChild(metaElement);
+
+      const fileDetails = document.createElement("div");
+      fileDetails.className = "file-message";
+      const imageSource = imageSourceForMessage(m);
+      if (imageSource) {
+        const image = document.createElement("img");
+        image.className = "file-image-thumb";
+        image.loading = "lazy";
+        image.decoding = "async";
+        image.alt = m.name;
+        image.src = imageSource;
+        image.addEventListener("error", () => image.remove(), { once: true });
+        fileDetails.appendChild(image);
+      }
+      const name = document.createElement("strong");
+      name.textContent = m.name;
+      const status = document.createElement("span");
+      status.textContent = `${size} · ${m.status || ""}`;
+      fileDetails.append(name, status);
+      if (m.savedPath) {
+        const savedPath = document.createElement("small");
+        savedPath.textContent = m.savedPath;
+        fileDetails.appendChild(savedPath);
+      }
+      div.appendChild(fileDetails);
+    } else {
+      div.innerHTML = `<div class="meta">${escapeHtml(meta)}</div>${escapeHtml(m.text)}`;
+    }
+    if (m.me && m.type !== "file" && m.id && m.retractUntil > Date.now()) {
+      const retract = document.createElement("button");
+      retract.className = "msg-retract";
+      retract.type = "button";
+      retract.textContent = "撤回";
+      retract.setAttribute("aria-label", "撤回这条消息");
+      retract.disabled = pendingMessageRetractions.has(m.id);
+      retract.addEventListener("click", () => requestMessageRetraction(state.currentChat, m.id, retract));
+      window.setTimeout(() => retract.remove(), Math.max(0, m.retractUntil - Date.now()));
+      div.appendChild(retract);
+    }
+    msgs.appendChild(div);
+  }
+  state.animatedMessageIds.clear();
+  msgs.scrollTop = msgs.scrollHeight;
+}
+
+function requestMessageRetraction(chat, messageId, button) {
+  if (!chat || pendingMessageRetractions.has(messageId)) return;
+  const message = (state.messages[chatKey(chat)] || []).find(item => item.id === messageId);
+  if (!message || !message.me || message.retracted || message.type === "file" ||
+      !message.retractUntil || Date.now() > message.retractUntil) {
+    button.remove();
+    return;
+  }
+  pendingMessageRetractions.add(messageId);
+  button.disabled = true;
+  post({ type: "retractMessage", chatType: chat.type, chatId: chat.id, messageId });
+}
+
+function applyMessageRetraction(chatType, chatId, messageId) {
+  const key = chatKey({ type: chatType, id: chatId });
+  const message = (state.messages[key] || []).find(item => item.id === messageId);
+  if (!message || message.retracted) return false;
+  message.retracted = true;
+  message.text = "";
+  message.retractUntil = 0;
+  pendingMessageRetractions.delete(messageId);
+  persistChatState();
+  renderSidebar();
+  if (chatKey(state.currentChat) === key) renderChat();
+  return true;
+}
+
+function playChatSwitchAnimation() {
+  const targets = [$("chat-header").closest(".chat-header"), $("messages")];
+  for (const target of targets) {
+    target.classList.remove("chat-switch-enter");
+    void target.offsetWidth;
+    target.classList.add("chat-switch-enter");
+  }
+}
+
+function clearChatSwitchAnimation(event) {
+  if (event.target !== event.currentTarget ||
+      !["chat-header-switch", "chat-messages-switch"].includes(event.animationName)) return;
+  event.currentTarget.classList.remove("chat-switch-enter");
+}
+
+$("chat-header").closest(".chat-header").addEventListener("animationend", clearChatSwitchAnimation);
+$("messages").addEventListener("animationend", clearChatSwitchAnimation);
+
+function removeUnavailableGroupChats() {
+  const knownGroups = new Set(state.groups.map(group => group.groupId));
+  let removed = false;
+  for (const key of Object.keys(state.messages)) {
+    if (!key.startsWith("group:") || knownGroups.has(key.slice(6))) continue;
+    delete state.messages[key];
+    delete state.unread[key];
+    removed = true;
+  }
+  for (const key of Object.keys(state.unread)) {
+    if (key.startsWith("group:") && !knownGroups.has(key.slice(6))) {
+      delete state.unread[key];
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+let renderFrame = 0;
+function render() {
+  if (renderFrame) cancelAnimationFrame(renderFrame);
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0;
+    renderSidebar();
+    renderChat();
+    updateSettingsIpBox();
+  });
+}
+
+function selectChat(c) {
+  if (!appUnlocked) return;
+  if (c.type === "peer" &&
+      !state.online.some(peer => peer.ip === c.id) &&
+      !(Array.isArray(state.messages[chatKey(c)]) && state.messages[chatKey(c)].length > 0)) return;
+  state.currentChat = c;
+  markChatRead(c);
+  persistChatState();
+  render();
+  $("input").focus();
+}
+
+function pushMessage(chat, msg) {
+  if (!appUnlocked) return;
+  if (chat.type === "group" && nativeStateLoaded &&
+      !state.groups.some(group => group.groupId === chat.id)) return;
+  const k = chatKey(chat);
+  msg.receivedAt = Date.now();
+  msg.id ||= (crypto.randomUUID ? crypto.randomUUID() :
+    `${msg.receivedAt}-${Math.random().toString(16).slice(2)}`);
+  msg.senderName ||= msg.me ? (state.displayName || "我") : peerName(msg.from);
+  state.animatedMessageIds.add(msg.id);
+  (state.messages[k] ||= []).push(msg);
+  if (!msg.me && !isChatVisible(chat)) {
+    state.unread[k] = (state.unread[k] || 0) + 1;
+  }
+  persistChatState();
+  renderSidebar();
+  if (state.currentChat && chatKey(state.currentChat) === k) renderChat();
+}
+
+function isChatVisible(chat) {
+  return state.currentChat && chatKey(state.currentChat) === chatKey(chat) &&
+    document.visibilityState === "visible" && document.hasFocus();
+}
+
+function markChatRead(chat) {
+  if (!chat) return;
+  delete state.unread[chatKey(chat)];
+  persistChatState();
+  updateDocumentTitle();
+}
+
+function updateDocumentTitle() {
+  const unreadCount = Object.values(state.unread).reduce((sum, count) => sum + count, 0);
+  document.title = unreadCount ? `(${unreadCount}) LAN Chat` : "LAN Chat";
+}
+
+function finishFirstRunIntro() {
+  const intro = $("first-run-intro");
+  if (intro.hidden) return;
+  stopIntroAnimation();
+  intro.hidden = true;
+  intro.classList.remove("intro-ready");
+  intro.dataset.scene = "opening";
+  localStorage.setItem("lanchat.onboarding.completed.v1", "true");
+  setLockScreenVisible(lockScreenRequired);
+  if (lockScreenRequired) {
+    if (!$("unlock-password").disabled) $("unlock-password").focus();
+  } else if (!$("input").disabled) $("input").focus();
+  else $("btn-settings").focus();
+}
+
+const introAnimationSteps = [
+  { scene: "identity", duration: 2600 },
+  { scene: "security", duration: 5200 },
+  { scene: "features", duration: 5000 },
+  { scene: "exit", duration: 950 },
+];
+
+function setIntroAnimationStep(index, runToken) {
+  if (runToken !== introRunToken || $("first-run-intro").hidden) return;
+  if (index >= introAnimationSteps.length) {
+    finishFirstRunIntro();
+    return;
+  }
+  const step = introAnimationSteps[index];
+  if (step.scene === "exit" && lockScreenRequired) setLockScreenVisible(true);
+  $("first-run-intro").dataset.scene = step.scene;
+  introAnimationTimer = window.setTimeout(
+    () => setIntroAnimationStep(index + 1, runToken),
+    step.duration
+  );
+}
+
+function stopIntroAnimation() {
+  introRunToken++;
+  if (introAnimationTimer !== null) {
+    clearTimeout(introAnimationTimer);
+    introAnimationTimer = null;
+  }
+}
+
+function startIntroAnimation() {
+  stopIntroAnimation();
+  const runToken = introRunToken;
+  const intro = $("first-run-intro");
+  intro.dataset.scene = "opening";
+  intro.classList.remove("intro-ready");
+  void intro.offsetWidth;
+  requestAnimationFrame(() => {
+    if (runToken !== introRunToken) return;
+    intro.classList.add("intro-ready");
+    introAnimationTimer = window.setTimeout(
+      () => setIntroAnimationStep(0, runToken),
+      1000
+    );
+  });
+}
+
+function showFirstRunIntro(force = false) {
+  if (!force && (firstRunIntroQueued ||
+      localStorage.getItem("lanchat.onboarding.completed.v1") === "true")) return false;
+  firstRunIntroQueued = true;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    const intro = $("first-run-intro");
+    intro.hidden = false;
+    intro.focus({ preventScroll: true });
+    startIntroAnimation();
+  }));
+  return true;
+}
+
+$("btn-intro-preview").addEventListener("click", () => {
+  $("dialog-settings").close();
+  showFirstRunIntro(true);
+});
+$("first-run-intro").addEventListener("keydown", event => {
+  if (event.key === "Tab") {
+    event.preventDefault();
+    $("first-run-intro").focus({ preventScroll: true });
+  }
+});
+$("setting-animation-speed").addEventListener("input", event => {
+  animationSpeed = Math.max(50, Math.min(200, Number(event.currentTarget.value) || 100));
+  localStorage.setItem("lanchat.animationSpeed", String(animationSpeed));
+  applyAnimationSpeed();
+  post({ type: "setAnimationSpeed", speed: String(animationSpeed) });
+});
+$("accent-choices").addEventListener("click", event => {
+  const choice = event.target.closest(".accent-choice");
+  if (!choice) return;
+  accentColor = choice.dataset.accent;
+  localStorage.setItem("lanchat.accentColor", accentColor);
+  applyTheme();
+});
+
+function activateAfterHistoryLoad() {
+  if (!nativeUnlocked || !chatHistoryReady || appUnlocked) return;
+  appUnlocked = true;
+  setLockScreenVisible(false);
+  $("lock-error").textContent = "";
+  desktopNotificationsEnabled = localStorage.getItem("lanchat.desktopNotifications") !== "false";
+  post({ type: "setNotificationPreference", enabled: desktopNotificationsEnabled });
+  notificationPosition = localStorage.getItem("lanchat.notificationPosition") || "top-right";
+  if (!["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].includes(notificationPosition)) {
+    notificationPosition = "top-right";
+  }
+  post({ type: "setNotificationPosition", position: notificationPosition });
+  syncNotificationTheme();
+  post({ type: "setAnimationSpeed", speed: String(animationSpeed) });
+  const savedName = localStorage.getItem("lanchat.displayName");
+  if (savedName) {
+    state.displayName = savedName;
+    profileInitialized = true;
+    post({ type: "setProfile", name: savedName });
+  }
+  if (legacyHistoryPending) persistChatState();
+  post({ type: "historyReady" });
+  render();
+}
+
+function setLockScreenVisible(visible) {
+  const screen = $("lock-screen");
+  if (!visible) {
+    screen.hidden = true;
+    screen.classList.remove("lock-screen-visible");
+    return;
+  }
+  if (!screen.hidden && screen.classList.contains("lock-screen-visible")) return;
+  screen.hidden = false;
+  screen.classList.remove("lock-screen-visible");
+  requestAnimationFrame(() => {
+    if (!screen.hidden) screen.classList.add("lock-screen-visible");
+  });
+}
+
+$("lock-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if (nativeUnlocked || !appLockEnabled) return;
+  const password = $("unlock-password").value;
+  if (!password) return;
+  $("btn-unlock").disabled = true;
+  $("lock-error").textContent = "";
+  post({ type: "unlockApp", password });
+  $("unlock-password").value = "";
+});
+
+function openInviteDialog(iv) {
+  const dlg = $("dialog-invite");
+  $("invite-text").innerHTML =
+    `<strong>${escapeHtml(peerName(iv.inviter))}</strong> 邀请你加入群聊<br>「${escapeHtml(iv.name)}」<br>是否同意？`;
+  dlg.dataset.inviteId = iv.inviteId;
+  dlg.showModal();
+}
+
+$("btn-invite-accept").onclick = () => {
+  const dlg = $("dialog-invite");
+  post({ type: "respondInvite", inviteId: dlg.dataset.inviteId, accept: true });
+  dlg.close();
+};
+$("btn-invite-reject").onclick = () => {
+  const dlg = $("dialog-invite");
+  post({ type: "respondInvite", inviteId: dlg.dataset.inviteId, accept: false });
+  dlg.close();
+};
+
+function renderGroupPeerChecklist() {
+  const box = $("group-peer-list");
+  box.innerHTML = "";
+  if (state.online.length === 0) {
+    box.innerHTML = `<div class="empty-hint">当前没有在线设备</div>`;
+    return;
+  }
+  for (const p of state.online) {
+    const row = document.createElement("label");
+    row.className = "peer-check-row";
+    row.innerHTML = `
+      <input type="checkbox" value="${escapeHtml(p.ip)}">
+      <div>
+        <div class="peer-check-name">${escapeHtml(p.name || "匿名")}</div>
+        <div class="peer-check-ip">${escapeHtml(p.ip)}</div>
+      </div>
+    `;
+    box.appendChild(row);
+  }
+}
+
+$("btn-new-group").onclick = () => {
+  $("group-name").value = "";
+  renderGroupPeerChecklist();
+  $("dialog-create-group").showModal();
+};
+$("btn-group-cancel").onclick = () => $("dialog-create-group").close();
+$("btn-group-ok").onclick = () => {
+  const name = $("group-name").value.trim();
+  if (!name) { toast("请输入群名称"); return; }
+  const checked = Array.from(
+    $("group-peer-list").querySelectorAll('input[type="checkbox"]:checked')
+  ).map(x => x.value);
+  if (checked.length === 0) { toast("请至少选择一个在线设备"); return; }
+  post({ type: "createGroup", name, invitees: checked.join(",") });
+  $("dialog-create-group").close();
+};
+
+const confirmationQueue = [];
+let confirmationInProgress = false;
+function showNextConfirmation() {
+  if (confirmationInProgress || !confirmationQueue.length) return;
+  confirmationInProgress = true;
+  const request = confirmationQueue.shift();
+  const dialog = $("dialog-confirm");
+  $("confirm-title").textContent = request.title;
+  $("confirm-message").textContent = request.message;
+  $("btn-confirm-ok").textContent = request.confirmLabel;
+  $("btn-confirm-cancel").onclick = () => dialog.close("cancel");
+  $("btn-confirm-ok").onclick = () => dialog.close("confirm");
+  dialog.addEventListener("close", () => {
+    const accepted = dialog.returnValue === "confirm";
+    confirmationInProgress = false;
+    request.resolve(accepted);
+    showNextConfirmation();
+  }, { once: true });
+  dialog.showModal();
+}
+
+function confirmAction(title, message, confirmLabel = "确认") {
+  return new Promise(resolve => {
+    confirmationQueue.push({ title, message, confirmLabel, resolve });
+    showNextConfirmation();
+  });
+}
+
+let managedGroupId = "";
+function renderGroupManager() {
+  const group = state.groups.find(g => g.groupId === managedGroupId);
+  if (!group) {
+    $("dialog-manage-group").close();
+    return;
+  }
+  const owner = group.isOwner === true;
+  $("manage-group-name").value = group.name || "";
+  $("manage-group-name").disabled = !owner;
+  $("manage-group-role").textContent = owner
+    ? "你是群主，可以管理群名称、成员和邀请。"
+    : `群主：${peerName(group.owner)}。你可以退出群聊。`;
+  $("btn-manage-rename").hidden = !owner;
+  $("btn-manage-invite").hidden = !owner;
+  $("manage-group-invite-label").hidden = !owner;
+  $("manage-group-invitees").hidden = !owner;
+  const leaveButton = $("btn-group-leave");
+  leaveButton.textContent = owner ? "解散群聊" : "退出群聊";
+  leaveButton.className = owner ? "filled-btn danger-filled-btn" : "text-btn";
+
+  const members = $("manage-group-members");
+  members.innerHTML = "";
+  for (const ip of group.members || []) {
+    const row = document.createElement("div");
+    row.className = "member-row";
+    const info = document.createElement("div");
+    info.className = "member-info";
+    info.innerHTML = `<div class="peer-check-name">${escapeHtml(peerName(ip))}${ip === group.owner ? '<span class="owner-badge">群主</span>' : ""}</div><div class="peer-check-ip">${escapeHtml(ip)}</div>`;
+    row.appendChild(info);
+    if (owner && ip !== group.owner) {
+      const remove = document.createElement("button");
+      remove.className = "text-btn danger-btn";
+      remove.textContent = "移除";
+      remove.onclick = async () => {
+        if (await confirmAction("移出群成员", `确定将 ${peerName(ip)} 移出群聊吗？`, "移除")) {
+          post({ type: "manageGroup", action: "remove", groupId: managedGroupId, memberIp: ip });
+        }
+      };
+      row.appendChild(remove);
+    }
+    members.appendChild(row);
+  }
+  if (!members.children.length) members.innerHTML = `<div class="empty-hint">暂无成员</div>`;
+
+  const invitees = $("manage-group-invitees");
+  invitees.innerHTML = "";
+  const currentMembers = new Set(group.members || []);
+  const available = state.online.filter(peer => !currentMembers.has(peer.ip));
+  if (!available.length) {
+    invitees.innerHTML = `<div class="empty-hint">没有可邀请的在线设备</div>`;
+  } else {
+    for (const peer of available) {
+      const row = document.createElement("label");
+      row.className = "peer-check-row";
+      row.innerHTML = `<input type="checkbox" value="${escapeHtml(peer.ip)}"><div><div class="peer-check-name">${escapeHtml(peer.name || "匿名")}</div><div class="peer-check-ip">${escapeHtml(peer.ip)}</div></div>`;
+      invitees.appendChild(row);
+    }
+  }
+}
+
+$("btn-group-manage").onclick = () => {
+  if (!state.currentChat || state.currentChat.type !== "group") return;
+  managedGroupId = state.currentChat.id;
+  renderGroupManager();
+  $("dialog-manage-group").showModal();
+};
+$("btn-manage-cancel").onclick = () => $("dialog-manage-group").close();
+$("btn-manage-rename").onclick = () => {
+  const name = $("manage-group-name").value.trim();
+  if (!name) { toast("群名称不能为空"); return; }
+  post({ type: "manageGroup", action: "rename", groupId: managedGroupId, name });
+};
+$("btn-manage-invite").onclick = () => {
+  const checked = Array.from(
+    $("manage-group-invitees").querySelectorAll('input[type="checkbox"]:checked')
+  ).map(input => input.value);
+  if (!checked.length) { toast("请选择要邀请的在线设备"); return; }
+  post({ type: "manageGroup", action: "invite", groupId: managedGroupId, memberIps: checked.join(",") });
+};
+$("btn-group-leave").onclick = async () => {
+  const group = state.groups.find(g => g.groupId === managedGroupId);
+  if (!group) return;
+  const action = group.isOwner ? "dissolve" : "leave";
+  const title = group.isOwner ? "解散群聊" : "退出群聊";
+  const prompt = group.isOwner
+    ? `解散「${group.name}」后，所有成员将无法继续使用此群聊。此操作无法撤销。`
+    : `退出「${group.name}」后，你将不再收到此群聊的消息。`;
+  if (await confirmAction(title, prompt, group.isOwner ? "解散群聊" : "退出群聊")) {
+    post({ type: "manageGroup", action, groupId: managedGroupId });
+    $("dialog-manage-group").close();
+  }
+};
+
+function openSettings() {
+  $("settings-name").value = state.displayName || "";
+  $("setting-desktop-notifications").checked = desktopNotificationsEnabled;
+  $("setting-notification-position").value = notificationPosition;
+  settingsThemeOriginal = themePreference;
+  $("setting-theme").value = themePreference;
+  $("setting-chat-size").value = chatFontSize;
+  setChatFontSize(chatFontSize);
+  $("setting-app-lock").checked = appLockEnabled;
+  $("setting-app-lock-current").value = "";
+  $("setting-app-lock-password").value = "";
+  $("setting-app-lock-confirm").value = "";
+  $("setting-app-lock-current").hidden = !appLockEnabled;
+  $("app-lock-fields").hidden = !appLockEnabled;
+  updateSettingsIpBox();
+  $("dialog-settings").showModal();
+  post({ type: "getState" });
+}
+$("btn-settings").onclick = openSettings;
+$("btn-settings-cancel").onclick = () => {
+  themePreference = settingsThemeOriginal;
+  $("setting-theme").value = themePreference;
+  applyTheme();
+  syncNotificationTheme();
+  $("dialog-settings").close();
+};
+$("dialog-settings").addEventListener("cancel", () => {
+  themePreference = settingsThemeOriginal;
+  applyTheme();
+  syncNotificationTheme();
+});
+$("setting-theme").onchange = () => {
+  themePreference = $("setting-theme").value;
+  applyTheme();
+  syncNotificationTheme();
+};
+$("setting-app-lock").onchange = () => {
+  $("app-lock-fields").hidden = !appLockEnabled && !$("setting-app-lock").checked;
+  $("setting-app-lock-current").hidden = !appLockEnabled;
+};
+$("setting-chat-size").oninput = event => setChatFontSize(event.target.value);
+$("btn-export-history").onclick = () => {
+  const rows = Object.entries(state.messages).flatMap(([key, messages]) =>
+    (Array.isArray(messages) ? messages : []).map(message => ({ key, message })));
+  if (!rows.length) { toast("没有可导出的聊天记录"); return; }
+  rows.sort((a, b) => (a.message.receivedAt || 0) - (b.message.receivedAt || 0));
+  const pad = number => String(number).padStart(2, "0");
+  const lines = rows.map(({ message }) => {
+    const time = new Date(message.receivedAt || Date.now());
+    const stamp = `${time.getFullYear()}.${pad(time.getMonth() + 1)}.${pad(time.getDate())} ${pad(time.getHours())}:${pad(time.getMinutes())}`;
+    const username = (message.senderName || (message.me ? (state.displayName || "我") : peerName(message.from)))
+      .replace(/[\r\n]+/g, " ");
+    const content = (message.retracted ? "撤回了一条消息" :
+      message.type === "file" ? `文件：${message.name}` : (message.text || ""))
+      .replace(/[\r\n]+/g, " ");
+    return `${username} [${stamp}]: ${content}`;
+  });
+  const blob = new Blob(["\uFEFF", lines.join("\r\n")], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `LANChat-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}.txt`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast("聊天记录已导出");
+};
+$("btn-reset-name").onclick = () => {
+  $("settings-name").value = machineDefaultName();
+};
+$("btn-settings-save").onclick = () => {
+  const name = $("settings-name").value.trim();
+  if (!name) { toast("显示名不能为空"); return; }
+  const targetLockEnabled = $("setting-app-lock").checked;
+  const newPassword = $("setting-app-lock-password").value;
+  const confirmPassword = $("setting-app-lock-confirm").value;
+  const currentPassword = $("setting-app-lock-current").value;
+  let lockRequest = null;
+  if (targetLockEnabled && newPassword) {
+    if (newPassword.length < 6) { toast("应用密码至少需要 6 位"); return; }
+    if (newPassword !== confirmPassword) { toast("两次输入的新密码不一致"); return; }
+    if (appLockEnabled && !currentPassword) { toast("请输入当前应用密码"); return; }
+    lockRequest = { type: "setAppLock", enabled: true, password: newPassword, currentPassword };
+  } else if (targetLockEnabled && !appLockEnabled) {
+    toast("请先设置至少 6 位的新密码");
+    return;
+  } else if (!targetLockEnabled && appLockEnabled) {
+    if (!currentPassword) { toast("请输入当前应用密码以关闭应用锁"); return; }
+    lockRequest = { type: "setAppLock", enabled: false, currentPassword };
+  }
+
+  desktopNotificationsEnabled = $("setting-desktop-notifications").checked;
+  localStorage.setItem("lanchat.desktopNotifications", desktopNotificationsEnabled ? "true" : "false");
+  post({ type: "setNotificationPreference", enabled: desktopNotificationsEnabled });
+  notificationPosition = $("setting-notification-position").value;
+  localStorage.setItem("lanchat.notificationPosition", notificationPosition);
+  post({ type: "setNotificationPosition", position: notificationPosition });
+  themePreference = $("setting-theme").value;
+  localStorage.setItem("lanchat.theme", themePreference);
+  applyTheme();
+  syncNotificationTheme();
+  setChatFontSize($("setting-chat-size").value);
+  if (lockRequest) post(lockRequest);
+  state.displayName = name;
+  profileInitialized = true;
+  localStorage.setItem("lanchat.displayName", name);
+  post({ type: "setProfile", name });
+  $("dialog-settings").close();
+  renderSidebar();
+  renderChat();
+  $("setting-app-lock-current").value = "";
+  $("setting-app-lock-password").value = "";
+  $("setting-app-lock-confirm").value = "";
+  toast("显示名已保存并广播");
+};
+
+const MAX_FILE_SIZE = 1024 * 1024 * 1024;
+const FILE_CHUNK_SIZE = 32 * 1024;
+const pendingOutgoingFileTransfers = new Map();
+const incomingFileOfferQueue = [];
+let promptingForIncomingFile = false;
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+$("btn-attach").onclick = () => {
+  if (state.currentChat) $("file-input").click();
+};
+$("file-input").addEventListener("change", async event => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file || !state.currentChat) return;
+  if (file.size > MAX_FILE_SIZE) {
+    toast("文件不能超过 1 GB");
+    return;
+  }
+
+  const fileId = crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const chat = { ...state.currentChat };
+  const message = {
+    type: "file",
+    transferId: fileId,
+    name: file.name,
+    size: file.size,
+    status: "等待接收",
+    text: `文件：${file.name}`,
+    me: true,
+  };
+  pushMessage(chat, message);
+  pendingOutgoingFileTransfers.set(fileId, { file, chat, message });
+  post({
+    type: "sendFileOffer",
+    chatType: chat.type,
+    chatId: chat.id,
+    fileId,
+    fileName: file.name,
+    fileSize: String(file.size),
+  });
+  if (file.size <= MAX_IMAGE_PREVIEW_BYTES && isPreviewableImage(file.name, file.type)) {
+    void createImageThumbnail(file).then(previewData => {
+      if (!previewData) return;
+      message.previewData = previewData;
+      persistChatState();
+      if (chatKey(state.currentChat) === chatKey(chat)) renderChat();
+    }).catch(error => {
+      console.warn("Could not generate an image thumbnail:", error);
+    });
+  }
+
+});
+
+async function sendFileChunks(file, chat, fileId, message) {
+  const count = Math.max(1, Math.ceil(file.size / FILE_CHUNK_SIZE));
+  try {
+    for (let index = 0; index < count; index++) {
+      const start = index * FILE_CHUNK_SIZE;
+      const bytes = new Uint8Array(await file.slice(start, Math.min(start + FILE_CHUNK_SIZE, file.size)).arrayBuffer());
+      post({
+        type: "sendFileChunk",
+        chatType: chat.type,
+        chatId: chat.id,
+        fileId,
+        fileName: file.name,
+        fileSize: String(file.size),
+        chunkIndex: String(index),
+        chunkCount: String(count),
+        data: bytesToBase64(bytes),
+      });
+    }
+  } catch (error) {
+    console.error("Could not read file for transfer:", error);
+    message.status = "发送失败";
+    persistChatState();
+    renderChat();
+    toast("读取文件失败");
+  }
+}
+
+async function promptForIncomingFiles() {
+  if (promptingForIncomingFile) return;
+  promptingForIncomingFile = true;
+  while (incomingFileOfferQueue.length) {
+    const offer = incomingFileOfferQueue.shift();
+    const accepted = await confirmAction(
+      "接收大文件",
+      `${peerName(offer.from)} 想发送「${offer.name}」（${formatFileSize(Number(offer.size) || 0)}）。是否接收？`,
+      "接收"
+    );
+    post({
+      type: "respondFileOffer",
+      from: offer.from,
+      groupId: offer.groupId,
+      fileId: offer.fileId,
+      accept: accepted,
+    });
+  }
+  promptingForIncomingFile = false;
+}
+
+function queueIncomingFileOffer(offer) {
+  incomingFileOfferQueue.push(offer);
+  void promptForIncomingFiles();
+}
+
+$("send").onclick = () => {
+  const text = $("input").value.trim();
+  if (!text || !state.currentChat) return;
+  if (state.currentChat.type === "peer") {
+    if (!state.online.some(peer => peer.ip === state.currentChat.id)) {
+      toast("对方当前离线，消息未发送");
+      return;
+    }
+    const messageId = crypto.randomUUID ? crypto.randomUUID() :
+      `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    pendingPrivateMessages.set(messageId, {
+      to: state.currentChat.id,
+      text,
+    });
+    post({ type: "sendPrivate", to: state.currentChat.id, text, messageId });
+  } else {
+    const messageId = crypto.randomUUID ? crypto.randomUUID() :
+      `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    post({ type: "sendGroup", groupId: state.currentChat.id, text, messageId });
+    // 群消息本地回显由 C++ 的 groupMessage(me:true) 推送，这里不重复加
+  }
+  $("input").value = "";
+  $("input").style.height = "auto";
+};
+$("input").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("send").click();
+  }
+});
+$("input").addEventListener("input", () => {
+  const el = $("input");
+  el.style.height = "auto";
+  el.style.height = Math.min(el.scrollHeight, 140) + "px";
+});
+
+$("btn-refresh-peers").onclick = () => post({ type: "refreshPeers" });
+
+function handleMessage(e) {
+  let msg = e.data;
+  if (typeof msg === "string") {
+    try { msg = JSON.parse(msg); } catch { return; }
+  }
+  if (msg.type === "appLockState") {
+    appLockEnabled = msg.enabled === true;
+    nativeUnlocked = msg.locked !== true && !msg.configError;
+    lockScreenRequired = msg.locked === true || Boolean(msg.configError);
+    const introWillPlay = showFirstRunIntro();
+    setLockScreenVisible(lockScreenRequired && !introWillPlay);
+    $("btn-unlock").disabled = false;
+    $("unlock-password").disabled = Boolean(msg.configError);
+    $("lock-error").textContent = msg.configError
+      ? "应用锁配置损坏，网络功能已禁用。请恢复 app-lock.dat 后重启。"
+      : "";
+    $("lock-form").hidden = !appLockEnabled && !msg.configError;
+    if (nativeUnlocked) activateAfterHistoryLoad();
+    else if (!msg.configError && !introWillPlay) $("unlock-password").focus();
+    return;
+  }
+  if (msg.type === "appUnlockFailed") {
+    $("btn-unlock").disabled = false;
+    $("unlock-password").focus();
+    $("lock-error").textContent = msg.message || "密码错误，请重试";
+    return;
+  }
+  if (msg.type === "chatHistory") {
+    try {
+      if (msg.data) {
+        const data = JSON.parse(msg.data);
+        if (!data || typeof data !== "object") throw new Error("Invalid history payload");
+        state.messages = data.messages && typeof data.messages === "object" ? data.messages : {};
+        state.unread = data.unread && typeof data.unread === "object" ? data.unread : {};
+        state.currentChat = data.currentChat &&
+          ["peer", "group"].includes(data.currentChat.type) &&
+          typeof data.currentChat.id === "string" ? data.currentChat : null;
+        localStorage.removeItem("lanchat.chatState.v1");
+        legacyHistoryPending = false;
+      } else {
+        legacyHistoryPending = restoreChatState();
+      }
+      chatHistoryReadFailed = false;
+    } catch (error) {
+      console.error("Could not decrypt or parse chat history:", error);
+      chatHistoryReadFailed = true;
+      toast("加密聊天记录无法读取；本次不会覆盖原记录");
+    }
+    chatHistoryReady = true;
+    activateAfterHistoryLoad();
+    return;
+  }
+  if (msg.type === "chatHistoryLoadFailed") {
+    chatHistoryReadFailed = true;
+    chatHistoryReady = true;
+    toast("加密聊天记录读取失败；本次不会覆盖原记录");
+    activateAfterHistoryLoad();
+    return;
+  }
+  if (!appUnlocked) return;
+  switch (msg.type) {
+    case "state":
+      {
+      const previousOrder = state.sidebarOrder.slice();
+      const previousChat = state.currentChat;
+      state.localIps = msg.localIps || [];
+      if (state.localIps.length && localIpRefreshTimer !== null) {
+        clearTimeout(localIpRefreshTimer);
+        localIpRefreshTimer = null;
+      }
+      if (msg.displayName && !profileInitialized) state.displayName = msg.displayName;
+      state.online = msg.online || [];
+      state.groups = msg.groups || [];
+      nativeStateLoaded = true;
+      state.pendingInvites = msg.pendingInvites || [];
+      const removedGroupHistory = removeUnavailableGroupChats();
+      let removedCurrentGroup = false;
+      if (state.currentChat?.type === "peer" &&
+          !state.online.some(peer => peer.ip === state.currentChat.id) &&
+          !(Array.isArray(state.messages[chatKey(state.currentChat)]) &&
+            state.messages[chatKey(state.currentChat)].length > 0)) {
+        state.currentChat = null;
+      }
+      if (previousChat?.type === "group" &&
+          !state.groups.some(group => group.groupId === previousChat.id)) {
+        removedCurrentGroup = true;
+        const removedKey = chatKey(previousChat);
+        const removedIndex = previousOrder.indexOf(removedKey);
+        const candidates = [
+          removedIndex > 0 ? previousOrder[removedIndex - 1] : null,
+          ...previousOrder.slice(Math.max(removedIndex + 1, 0)),
+          ...previousOrder.slice(0, Math.max(removedIndex - 1, 0)).reverse(),
+        ].filter(Boolean);
+        const nextKey = candidates.find(key => {
+          const [type, ...parts] = key.split(":");
+          const id = parts.join(":");
+          return type === "peer" || (type === "group" &&
+            state.groups.some(group => group.groupId === id));
+        });
+        if (nextKey) {
+          const [type, ...parts] = nextKey.split(":");
+          const id = parts.join(":");
+          const group = type === "group" ? state.groups.find(item => item.groupId === id) : null;
+          state.currentChat = { type, id, name: group ? group.name : peerName(id) };
+        } else {
+          state.currentChat = null;
+        }
+      }
+      if (removedGroupHistory || removedCurrentGroup) persistChatState();
+      if (!profileInitialized && state.localIps.length) {
+        const name = machineDefaultName();
+        state.displayName = name;
+        localStorage.setItem("lanchat.displayName", name);
+        profileInitialized = true;
+        post({ type: "setProfile", name });
+      }
+      if (state.currentChat?.type === "group") {
+        const g = state.groups.find(x => x.groupId === state.currentChat.id);
+        if (g) state.currentChat.name = g.name;
+      }
+      if ($("dialog-manage-group").open) renderGroupManager();
+      render();
+      if (state.currentChat && chatKey(state.currentChat) !== chatKey(previousChat)) {
+        requestAnimationFrame(() => $("input").focus());
+      }
+      break;
+      }
+
+    case "privateMessage":
+      {
+        const chat = { type: "peer", id: msg.from, name: peerName(msg.from) };
+        const incoming = {
+          from: msg.from,
+          text: msg.text,
+          id: msg.messageId,
+          legacyMessageIdPending: !msg.messageId,
+        };
+        pushMessage(chat, incoming);
+      }
+      break;
+    case "privateMessageId": {
+      const messages = state.messages[`peer:${msg.from}`] || [];
+      const message = [...messages].reverse().find(item =>
+        item.from === msg.from && item.legacyMessageIdPending);
+      if (message) {
+        message.id = msg.messageId;
+        delete message.legacyMessageIdPending;
+        persistChatState();
+        if (chatKey(state.currentChat) === `peer:${msg.from}`) renderChat();
+      }
+      break;
+    }
+    case "privateMessageSent":
+      {
+        pendingPrivateMessages.delete(msg.messageId);
+        const chat = { type: "peer", id: msg.to, name: peerName(msg.to) };
+        pushMessage(chat, {
+          from: state.localIps[0] || "",
+          text: msg.text,
+          me: true,
+          id: msg.messageId,
+          retractUntil: msg.retractable ? Date.now() + 60_000 : 0,
+        });
+      }
+      break;
+
+    case "groupMessage": {
+      const me = msg.me === true || state.localIps.includes(msg.from);
+      const g = state.groups.find(x => x.groupId === msg.groupId);
+      const chat = { type: "group", id: msg.groupId, name: g ? g.name : msg.groupId };
+      const incoming = { from: msg.from, text: msg.text, me, id: msg.messageId };
+      pushMessage(chat, incoming);
+      break;
+    }
+    case "groupMessageSent": {
+      const message = (state.messages[`group:${msg.groupId}`] || [])
+        .find(item => item.id === msg.messageId);
+      if (message) {
+        message.retractUntil = Date.now() + 60_000;
+        persistChatState();
+        if (chatKey(state.currentChat) === `group:${msg.groupId}`) renderChat();
+      }
+      break;
+    }
+    case "groupMessageFailed":
+      toast("群消息发送失败");
+      break;
+    case "messageRetracted":
+      applyMessageRetraction(msg.chatType, msg.chatId, msg.messageId);
+      break;
+    case "messageRetractResult":
+      pendingMessageRetractions.delete(msg.messageId);
+      if (msg.ok) {
+        applyMessageRetraction(msg.chatType, msg.chatId, msg.messageId);
+      } else {
+        toast("撤回失败：消息已超过 1 分钟或无法送达");
+        const key = chatKey({ type: msg.chatType, id: msg.chatId });
+        if (chatKey(state.currentChat) === key) renderChat();
+      }
+      break;
+
+    case "fileSent":
+    case "fileSendFailed": {
+      pendingOutgoingFileTransfers.delete(msg.fileId);
+      for (const messages of Object.values(state.messages)) {
+        const fileMessage = messages.find(message => message.transferId === msg.fileId);
+        if (fileMessage) {
+          fileMessage.status = msg.type === "fileSent" ? "已发送" : "发送失败";
+          break;
+        }
+      }
+      persistChatState();
+      renderSidebar();
+      renderChat();
+      if (msg.type === "fileSendFailed") toast("文件发送失败");
+      break;
+    }
+
+    case "fileOffer": {
+      queueIncomingFileOffer(msg);
+      break;
+    }
+
+    case "fileOfferReady": {
+      const transfer = pendingOutgoingFileTransfers.get(msg.fileId);
+      if (!transfer) break;
+      pendingOutgoingFileTransfers.delete(msg.fileId);
+      const acceptedCount = Number(msg.acceptedCount) || 0;
+      if (acceptedCount <= 0) {
+        transfer.message.status = "未接收";
+        persistChatState();
+        renderChat();
+        toast("没有接收方同意接收文件");
+        break;
+      }
+      transfer.message.status = "发送中";
+      persistChatState();
+      renderChat();
+      void sendFileChunks(transfer.file, transfer.chat, msg.fileId, transfer.message);
+      break;
+    }
+
+    case "fileOfferResponseFailed":
+      toast("大文件接收确认未能发送");
+      break;
+
+    case "fileReceived": {
+      const isGroup = Boolean(msg.groupId);
+      const group = isGroup ? state.groups.find(g => g.groupId === msg.groupId) : null;
+      const chat = isGroup
+        ? { type: "group", id: msg.groupId, name: group ? group.name : msg.groupId }
+        : { type: "peer", id: msg.from, name: peerName(msg.from) };
+      const incoming = {
+        type: "file",
+        transferId: msg.fileId,
+        name: msg.name,
+        size: Number(msg.size) || 0,
+        status: "已接收",
+        savedPath: msg.path,
+        text: `文件：${msg.name}`,
+        from: msg.from,
+      };
+      pushMessage(chat, incoming);
+      break;
+    }
+
+    case "fileReceiveFailed":
+      toast(`文件接收失败：${msg.name || "未知文件"}`);
+      break;
+
+    case "groupActionFailed":
+      toast(msg.message || "群聊操作失败");
+      break;
+
+    case "sendFailed":
+      {
+        const pending = pendingPrivateMessages.get(msg.messageId);
+        if (pending) {
+          pendingPrivateMessages.delete(msg.messageId);
+          if (state.currentChat?.type === "peer" &&
+              state.currentChat.id === pending.to && !$("input").value) {
+            $("input").value = pending.text;
+            $("input").dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        }
+        toast("发送失败：对方不可达，消息未保存");
+        break;
+      }
+    case "networkFailed":
+      toast(msg.message || "网络服务启动失败");
+      break;
+    case "profileFailed":
+      toast("用户名同步失败");
+      break;
+    case "notificationPreferenceFailed":
+      toast("提醒设置保存失败");
+      break;
+    case "notificationPositionFailed":
+      toast("通知位置保存失败");
+      break;
+    case "notificationThemeFailed":
+      toast("通知主题同步失败");
+      break;
+    case "chatHistorySaved":
+      if (legacyHistoryPending) {
+        localStorage.removeItem("lanchat.chatState.v1");
+        legacyHistoryPending = false;
+      }
+      break;
+    case "chatHistorySaveFailed":
+      toast("聊天记录加密保存失败");
+      break;
+    case "appLockSettingsChanged":
+      appLockEnabled = msg.enabled === true;
+      $("setting-app-lock").checked = appLockEnabled;
+      $("setting-app-lock-current").hidden = !appLockEnabled;
+      $("app-lock-fields").hidden = !appLockEnabled;
+      $("setting-app-lock-current").value = "";
+      $("setting-app-lock-password").value = "";
+      $("setting-app-lock-confirm").value = "";
+      toast(appLockEnabled ? "应用锁已启用" : "应用锁已关闭");
+      break;
+    case "appLockSettingsFailed":
+      toast(msg.message || "应用锁设置失败");
+      break;
+    case "inviteFailed":
+      toast("邀请发送失败");
+      break;
+    case "respondFailed":
+      toast("响应邀请失败");
+      break;
+    case "peerSecurityWarning":
+      toast(`安全校验失败：${msg.ip || "设备"}身份指纹不匹配`);
+      break;
+  }
+}
+
+window.addEventListener("focus", () => {
+  if (state.currentChat && document.visibilityState === "visible") {
+    markChatRead(state.currentChat);
+    renderSidebar();
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && document.hasFocus() && state.currentChat) {
+    markChatRead(state.currentChat);
+    renderSidebar();
+  }
+});
+
+function bootWhenWebViewReady() {
+  let attempts = 0;
+  const tryBoot = () => {
+    const candidate = window.chrome && window.chrome.webview;
+    if (!candidate) {
+      if (++attempts >= 40) {
+        const box = $("settings-device-ip");
+        if (box) box.textContent = "请在 LANChat 桌面客户端中查看";
+        return;
+      }
+      setTimeout(tryBoot, 50);
+      return;
+    }
+    wv = candidate;
+    wv.addEventListener("message", handleMessage);
+
+    post({ type: "ready" });
+  };
+  tryBoot();
+}
+
+setChatFontSize(chatFontSize);
+$("lock-form").hidden = true;
+bootWhenWebViewReady();

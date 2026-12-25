@@ -1,0 +1,67 @@
+Third-Party Notices
+===================
+
+This project incorporates the following third-party components.
+Each component is provided under its respective license, reproduced below.
+
+----------------------------------------------------------------------
+libsodium
+----------------------------------------------------------------------
+Copyright (c) 2013-2019 Frank Denis <j at pureftpd dot org>
+
+ISC License
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Note: libsodium is used unmodified. Certain files in libsodium carry
+additional permissive licenses (BSD-2-Clause, CC0-1.0, MIT, public
+domain). All are compatible with the project's LGPL license.
+
+----------------------------------------------------------------------
+Microsoft WebView2 SDK / WebView2Loader.dll
+----------------------------------------------------------------------
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+The WebView2 SDK headers and runtime loader are distributed under the
+Microsoft Software License Terms for the WebView2 SDK. They are used
+as a runtime dependency and are not modified.
+
+----------------------------------------------------------------------
+Microsoft Windows SDK headers and import libraries
+----------------------------------------------------------------------
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+Used under the Microsoft Windows SDK license terms for building and
+linking the application against Windows APIs (winsock2, iphlpapi,
+shlwapi, objbase, wincrypt, etc.).
+
+----------------------------------------------------------------------
+Material Web Components
+----------------------------------------------------------------------
+Copyright (c) Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Note: Material Web is loaded dynamically at runtime from
+./vendor/material-web.js (or the lanchat-assets.local virtual host).
+If the bundle is present in the distribution, this notice applies.
