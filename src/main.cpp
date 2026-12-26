@@ -1697,6 +1697,27 @@ static bool sendEncryptedToIp(const std::string& ip, uint8_t type,
     return sendFrame(target->sock, type, cipher.data(), cipher.size());
 }
 
+static bool sendPeerBlockedNotice(const std::string& ip) {
+    static constexpr ULONGLONG NOTICE_COOLDOWN_MS = 30 * 1000;
+    static std::mutex noticeMutex;
+    static std::unordered_map<std::string, ULONGLONG> lastNotified;
+
+    std::lock_guard<std::mutex> lock(noticeMutex);
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = lastNotified.begin(); it != lastNotified.end();) {
+        if (now - it->second >= NOTICE_COOLDOWN_MS) it = lastNotified.erase(it);
+        else ++it;
+    }
+    const auto previous = lastNotified.find(ip);
+    if (previous != lastNotified.end()) return true;
+
+    const std::string payload = "{\"name\":\"" +
+        jsonEscape(discovery_ns::get_name()) + "\"}";
+    if (!sendEncryptedToIp(ip, 0x13, payload)) return false;
+    lastNotified[ip] = now;
+    return true;
+}
+
 // ---------- 广播群消息给所有成员（除自己） ----------
 static void broadcastGroupMessage(const Group& g, const std::string& text,
                                   const std::string& fromIp, const std::string& messageId) {
@@ -2492,7 +2513,12 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
         fflush(stdout);
 
         if (isPeerBlocked(session->ip)) continue;
-        if (type == 0x10) {
+        if (type == 0x13) {
+            const std::string name = getStr(plain, "name");
+            g_bridge.sendToJs("{\"type\":\"peerBlockedNotice\",\"ip\":\"" +
+                jsonEscape(session->ip) + "\",\"name\":\"" +
+                jsonEscape(name.empty() ? session->ip : name) + "\"}");
+        } else if (type == 0x10) {
             pushPrivateMessage(session->ip, plain, "");
             queueDesktopNotification(peerNotificationName(session->ip), plain);
         } else if (type == 0x12) {
@@ -3108,8 +3134,11 @@ static void handleJsMessage(const std::string& json) {
             if (wasBlocked) g_blockedPeers.insert(ip);
             else g_blockedPeers.erase(ip);
         }
+        const bool noticeSent = persisted && blocked && !wasBlocked &&
+            sendPeerBlockedNotice(ip);
         g_bridge.sendToJs("{\"type\":\"peerBlockResult\",\"ip\":\"" +
             jsonEscape(ip) + "\",\"blocked\":" + (blocked ? "true" : "false") +
+            ",\"noticeSent\":" + (noticeSent ? "true" : "false") +
             ",\"ok\":" + (persisted ? "true}" : "false}"));
         if (persisted) pushStateToJs(true);
         return;
