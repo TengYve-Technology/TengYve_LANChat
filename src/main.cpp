@@ -270,6 +270,7 @@ int main() {
 #include <objbase.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <sddl.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 
@@ -303,6 +304,7 @@ int main() {
 #pragma comment(lib, "shlwapi.lib")
 
 static std::atomic<bool> g_running{true};
+static HANDLE g_singleInstanceMutex = nullptr;
 static std::mutex g_peersMutex;
 static std::unordered_map<SOCKET, std::string> g_peers;
 static std::mutex g_sendMutex;
@@ -3807,7 +3809,45 @@ static bool startNetworking() {
 }
 
 // ---------- 主函数（启动器） ----------
+static bool acquireSingleInstance() {
+    static constexpr wchar_t MUTEX_NAME[] = L"Global\\TengYve.LANChat.SingleInstance.v1";
+    PSECURITY_DESCRIPTOR securityDescriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;0x00100001;;;AU)", SDDL_REVISION_1,
+            &securityDescriptor, nullptr)) {
+        MessageBoxW(nullptr, L"无法创建应用单实例锁，LAN Chat 将退出。",
+                    L"LAN Chat", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES securityAttributes{};
+    securityAttributes.nLength = sizeof(securityAttributes);
+    securityAttributes.lpSecurityDescriptor = securityDescriptor;
+    SetLastError(ERROR_SUCCESS);
+    HANDLE mutex = CreateMutexExW(&securityAttributes, MUTEX_NAME,
+                                  CREATE_MUTEX_INITIAL_OWNER,
+                                  SYNCHRONIZE | MUTEX_MODIFY_STATE);
+    const DWORD error = GetLastError();
+    LocalFree(securityDescriptor);
+
+    if (!mutex) {
+        MessageBoxW(nullptr, L"无法确认 LAN Chat 是否已运行，应用将退出。",
+                    L"LAN Chat", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (error == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        MessageBoxW(nullptr, L"LAN Chat 已在这台电脑上运行。",
+                    L"LAN Chat", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+
+    g_singleInstanceMutex = mutex;
+    return true;
+}
+
 static int runApplication() {
+    if (!acquireSingleInstance()) return 1;
     if (GetConsoleWindow()) SetConsoleOutputCP(CP_UTF8);
 
     if (!crypto_ns::init()) { printf("[crypto] sodium_init failed\n"); return 1; }

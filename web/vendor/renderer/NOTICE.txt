@@ -1,0 +1,8 @@
+Offline chat rendering dependencies:
+
+- Marked 18.4.4 (MIT): https://github.com/markedjs/marked
+- KaTeX 0.18.2 (MIT): https://github.com/KaTeX/KaTeX
+- marked-katex-extension 5.1.13 (MIT): https://github.com/UziTech/marked-katex-extension
+- DOMPurify 3.5.2 (MPL-2.0 OR Apache-2.0): https://github.com/cure53/DOMPurify
+
+License texts are in the adjacent licenses directory.

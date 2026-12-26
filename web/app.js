@@ -207,124 +207,41 @@ function escapeHtml(s) {
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
 }
-function appendMarkdownInline(target, value) {
-  const text = String(value || "");
-  const tokens = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|_([^_\n]+)_/g;
-  let cursor = 0;
-  let match;
-  while ((match = tokens.exec(text))) {
-    target.appendChild(document.createTextNode(text.slice(cursor, match.index)));
-    let node;
-    if (match[1] !== undefined) {
-      try {
-        const url = new URL(match[2]);
-        if (url.protocol === "http:" || url.protocol === "https:") {
-          node = document.createElement("a");
-          node.href = url.href;
-          node.target = "_blank";
-          node.rel = "noopener noreferrer";
-          node.textContent = match[1];
-        }
-      } catch {}
-      if (!node) node = document.createTextNode(match[0]);
-    } else if (match[3] !== undefined) {
-      node = document.createElement("code");
-      node.textContent = match[3];
-    } else {
-      const content = match[4] ?? match[5] ?? match[6] ?? match[7] ?? match[8];
-      const tag = match[4] !== undefined || match[5] !== undefined ? "strong"
-        : match[6] !== undefined ? "del"
-        : match[7] !== undefined || match[8] !== undefined ? "em" : "span";
-      node = document.createElement(tag);
-      node.textContent = content;
-    }
-    target.appendChild(node);
-    cursor = tokens.lastIndex;
-  }
-  target.appendChild(document.createTextNode(text.slice(cursor)));
-}
+const markdownRenderer = new window.marked.Renderer();
+markdownRenderer.html = token => escapeHtml(token.text);
+window.marked.use(window.markedKatex({
+  throwOnError: false,
+  maxSize: 20,
+  maxExpand: 1000,
+}));
+
 function renderMarkdown(value) {
-  const fragment = document.createDocumentFragment();
-  const lines = String(value || "").replace(/\r\n?/g, "\n").split("\n");
-  let paragraph = [];
-  const flushParagraph = () => {
-    if (!paragraph.length) return;
-    const element = document.createElement("p");
-    paragraph.forEach((line, index) => {
-      if (index) element.appendChild(document.createElement("br"));
-      appendMarkdownInline(element, line);
-    });
-    fragment.appendChild(element);
-    paragraph = [];
-  };
-  for (let index = 0; index < lines.length;) {
-    const line = lines[index];
-    if (/^\s*```/.test(line)) {
-      flushParagraph();
-      const codeLines = [];
-      index++;
-      while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) {
-        codeLines.push(lines[index++]);
-      }
-      if (index < lines.length) index++;
-      const pre = document.createElement("pre");
-      const code = document.createElement("code");
-      code.textContent = codeLines.join("\n");
-      pre.appendChild(code);
-      fragment.appendChild(pre);
+  const html = window.marked.parse(String(value || ""), {
+    gfm: true,
+    breaks: true,
+    html: true,
+    renderer: markdownRenderer,
+  });
+  const fragment = window.DOMPurify.sanitize(html, {
+    RETURN_DOM_FRAGMENT: true,
+    FORBID_TAGS: ["img", "iframe", "form", "input", "button", "audio", "video", "source", "object", "embed"],
+  });
+  for (const link of fragment.querySelectorAll("a[href]")) {
+    let url;
+    try {
+      url = new URL(link.getAttribute("href"));
+    } catch {
+      link.removeAttribute("href");
       continue;
     }
-    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
-    if (heading) {
-      flushParagraph();
-      const element = document.createElement(`h${heading[1].length}`);
-      appendMarkdownInline(element, heading[2].replace(/\s+#+\s*$/, ""));
-      fragment.appendChild(element);
-      index++;
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      link.removeAttribute("href");
       continue;
     }
-    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
-      flushParagraph();
-      fragment.appendChild(document.createElement("hr"));
-      index++;
-      continue;
-    }
-    const listItem = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/.exec(line);
-    if (listItem) {
-      flushParagraph();
-      const ordered = Boolean(listItem[2]);
-      const list = document.createElement(ordered ? "ol" : "ul");
-      while (index < lines.length) {
-        const item = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/.exec(lines[index]);
-        if (!item || Boolean(item[2]) !== ordered) break;
-        const li = document.createElement("li");
-        appendMarkdownInline(li, item[3]);
-        list.appendChild(li);
-        index++;
-      }
-      fragment.appendChild(list);
-      continue;
-    }
-    if (/^\s*>\s?/.test(line)) {
-      flushParagraph();
-      const quote = document.createElement("blockquote");
-      while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
-        const content = document.createElement("p");
-        appendMarkdownInline(content, lines[index++].replace(/^\s*>\s?/, ""));
-        quote.appendChild(content);
-      }
-      fragment.appendChild(quote);
-      continue;
-    }
-    if (!line.trim()) {
-      flushParagraph();
-      index++;
-      continue;
-    }
-    paragraph.push(line);
-    index++;
+    link.href = url.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
   }
-  flushParagraph();
   return fragment;
 }
 function formatFileSize(bytes) {
@@ -696,7 +613,7 @@ function renderChat() {
   $("input").disabled = !peerOnline || peerBlocked;
   $("send").disabled = !peerOnline || peerBlocked;
   $("input").placeholder = peerBlocked ? "已拉黑此设备"
-    : peerOnline ? "输入消息...（支持 Markdown）" : "对方离线，暂时无法发送";
+    : peerOnline ? "输入消息...（支持 Markdown / KaTeX）" : "对方离线，暂时无法发送";
   header.textContent =
     (isGroup ? "群聊 · " : "私聊 · ") +
     (state.currentChat.name || state.currentChat.id.slice(0, 16));

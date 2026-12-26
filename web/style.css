@@ -498,6 +498,30 @@ html, body {
 .markdown-body a { color: var(--md-sys-color-primary); text-decoration: underline; }
 .msg.me .markdown-body a { color: inherit; }
 .markdown-body hr { border: 0; border-top: 1px solid var(--md-sys-color-outline-variant); }
+.markdown-body .katex { color: inherit; }
+.markdown-body .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  color: inherit;
+}
+.markdown-body .katex-error { color: var(--md-sys-color-error); }
+:root[data-theme="dark"] .markdown-body .katex[style*="color"],
+:root[data-theme="dark"] .markdown-body .katex [style*="color"] {
+  color: inherit !important;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .markdown-body .katex[style*="color"],
+  :root:not([data-theme]) .markdown-body .katex [style*="color"] {
+    color: inherit !important;
+  }
+}
+.markdown-body table { border-collapse: collapse; }
+.markdown-body th,
+.markdown-body td {
+  padding: 4px 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
 .msg .meta {
   font-size: 11px;
   opacity: .72;
