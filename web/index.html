@@ -98,7 +98,10 @@
             <div class="chat-header-text" id="chat-header">选择一个会话</div>
             <div class="chat-sub" id="chat-sub"></div>
           </div>
-          <button class="tonal-mini" id="btn-group-manage" hidden>群管理</button>
+          <div class="chat-header-actions">
+            <button class="tonal-mini" id="btn-peer-block" hidden>拉黑</button>
+            <button class="tonal-mini" id="btn-group-manage" hidden>群管理</button>
+          </div>
         </div>
         <div class="messages" id="messages"></div>
         <div class="composer">
@@ -180,6 +183,9 @@
       </div>
       <label class="settings-label">本机 IP 地址</label>
       <div class="ip-box" id="settings-device-ip"></div>
+      <label class="settings-label">黑名单</label>
+      <div class="settings-hint">被拉黑的设备无法向你发送私聊、群消息或文件；可随时取消。</div>
+      <div class="peer-checklist" id="blocked-peer-list"></div>
       <div class="settings-hint">发现端口 11454 · 聊天端口 45679</div>
       <label class="notification-setting">
         <input id="setting-desktop-notifications" type="checkbox">
@@ -222,6 +228,9 @@
       </div>
       <button class="tonal-mini full-width" id="btn-export-history">导出聊天记录为 TXT</button>
       <div class="settings-hint">聊天记录持续保存在本机，并使用 Windows 用户数据保护加密；不设记录条数上限。</div>
+      <label class="settings-label">应用更新</label>
+      <div class="settings-hint" id="app-version">当前版本：加载中</div>
+      <button class="tonal-mini full-width" id="btn-check-updates" type="button">检查更新</button>
       <label class="notification-setting">
         <input id="setting-app-lock" type="checkbox">
         <span>每次启动时要求输入密码</span>
@@ -236,9 +245,10 @@
         <input class="dialog-input" id="setting-app-lock-confirm" type="password" autocomplete="new-password">
       </div>
 
+      <!-- 关于（折叠框） -->
       <details class="about-box" id="about-box">
         <summary class="about-summary">关于</summary>
-        <pre class="about-content" id="about-content">Powered by _Fjc_(Github:FJC-2013XH)&GPT 6 Luna.Make sure human contributions outweigh AI contributions<pre>
+        <pre class="about-content" id="about-content">加载中…</pre>
       </details>
 
       <div class="dialog-actions">

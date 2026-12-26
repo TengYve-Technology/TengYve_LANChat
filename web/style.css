@@ -44,6 +44,18 @@
   --md-sys-elevation-2: 0 2px 6px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.08);
   --md-sys-elevation-3: 0 4px 12px rgba(0,0,0,.14), 0 2px 4px rgba(0,0,0,.08);
 }
+.blocked-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  font-size: 10px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+.msg .meta { display: flex; align-items: center; gap: 4px; }
 .offline-badge {
   margin-left: 6px;
   color: var(--md-sys-color-on-surface-variant);
@@ -365,6 +377,7 @@ html, body {
 }
 
 .chat-title-wrap { display: flex; flex-direction: column; gap: 2px; }
+.chat-header-actions { display: flex; align-items: center; gap: 8px; }
 .chat-header .tonal-mini[hidden] { display: none; }
 
 .chat-header-text {

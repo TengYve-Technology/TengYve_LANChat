@@ -7,6 +7,7 @@
 #include <objbase.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -57,8 +58,25 @@ static bool isValidName(const std::string& name) {
                                static_cast<int>(name.size()), nullptr, 0) > 0;
 }
 
+static std::string normalizedName(const std::string& name) {
+    std::string normalized = name;
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return normalized;
+}
+
+inline bool nameAvailable(const std::string& name) {
+    const std::string normalized = normalizedName(name);
+    std::lock_guard<std::mutex> lock(g_devicesMutex);
+    const ULONGLONG now = GetTickCount64();
+    return std::none_of(g_devices.begin(), g_devices.end(), [&](const Device& device) {
+        return now - device.lastSeen <= DEVICE_TIMEOUT_MS &&
+            normalizedName(device.name) == normalized;
+    });
+}
+
 inline bool set_name(const std::string& name) {
-    if (!isValidName(name)) return false;
+    if (!isValidName(name) || !nameAvailable(name)) return false;
     std::lock_guard<std::mutex> lock(g_nameMutex);
     g_displayName = name;
     return true;
@@ -119,14 +137,39 @@ static void recordDevice(const BeaconHeader& header, const char* nameBytes,
     if (!sourceIp) return;
 
     Device device{name, sourceIp, port, idToString(header.instanceId), GetTickCount64()};
-    std::lock_guard<std::mutex> lock(g_devicesMutex);
-    for (auto& current : g_devices) {
-        if (current.id == device.id) {
-            current = std::move(device);
-            return;
+    bool duplicateLocalName = false;
+    {
+        std::lock_guard<std::mutex> lock(g_devicesMutex);
+        for (auto& current : g_devices) {
+            if (current.id == device.id) {
+                current = device;
+                duplicateLocalName = normalizedName(device.name) ==
+                    normalizedName(get_name());
+                if (!duplicateLocalName) return;
+                break;
+            }
+        }
+        if (std::none_of(g_devices.begin(), g_devices.end(), [&](const Device& current) {
+                return current.id == device.id;
+            })) {
+            duplicateLocalName = normalizedName(device.name) ==
+                normalizedName(get_name());
+            g_devices.push_back(std::move(device));
         }
     }
-    g_devices.push_back(std::move(device));
+    if (!duplicateLocalName) return;
+
+    const std::string suffix = " (" + idToString(g_instanceId) + ")";
+    std::string uniqueName = name.substr(0, MAX_NAME_BYTES - suffix.size());
+    while (!uniqueName.empty() && !isValidName(uniqueName)) uniqueName.pop_back();
+    uniqueName += suffix;
+    if (!nameAvailable(uniqueName)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_nameMutex);
+        g_displayName = uniqueName;
+    }
+    printf("[discovery] duplicate display name; changed local name to %s\n",
+           uniqueName.c_str());
 }
 
 static void run() {

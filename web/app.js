@@ -3,9 +3,12 @@ const $ = id => document.getElementById(id);
 const state = {
   localIps: [],
   displayName: "",
+  version: "",
+  version: "",
   online: [],
   groups: [],
   pendingInvites: [],
+  blockedPeers: [],
   currentChat: null,
   messages: {},
   unread: {},
@@ -30,6 +33,8 @@ let chatHistoryReadFailed = false;
 let legacyHistoryPending = false;
 let nativeStateLoaded = false;
 let firstRunIntroQueued = false;
+let updateCheckStarted = false;
+let updateCheckWasManual = false;
 let lockScreenRequired = false;
 let introAnimationTimer = null;
 let introRunToken = 0;
@@ -267,6 +272,7 @@ let toastTimer = null;
 let toastCloseTimer = null;
 const pendingPrivateMessages = new Map();
 const pendingMessageRetractions = new Set();
+const pendingPeerBlockChanges = new Set();
 const toastElement = $("toast");
 function placeToastInDialog(dialog) {
   if (toastElement.matches(":popover-open")) toastElement.hidePopover();
@@ -384,10 +390,52 @@ function peerName(ip) {
   const p = state.online.find(x => x.ip === ip);
   return p ? (p.name || "匿名") : ip;
 }
+function isPeerBlocked(ip) {
+  return state.blockedPeers.includes(ip);
+}
 
 function updateSettingsIpBox() {
   const box = $("settings-device-ip");
   if (box) box.textContent = state.localIps.join("、") || "（尚未获取）";
+}
+
+function renderBlockedPeers() {
+  const list = $("blocked-peer-list");
+  if (!list) return;
+  list.replaceChildren();
+  if (!state.blockedPeers.length) {
+    list.innerHTML = `<div class="empty-hint">黑名单为空</div>`;
+    return;
+  }
+  for (const ip of state.blockedPeers) {
+    const row = document.createElement("div");
+    row.className = "member-row";
+    const info = document.createElement("div");
+    info.className = "member-info";
+    const name = document.createElement("div");
+    name.className = "peer-check-name";
+    name.textContent = peerName(ip);
+    const address = document.createElement("div");
+    address.className = "peer-check-ip";
+    address.textContent = ip;
+    info.append(name, address);
+    const unblock = document.createElement("button");
+    unblock.className = "text-btn";
+    unblock.type = "button";
+    unblock.textContent = pendingPeerBlockChanges.has(ip) ? "处理中…" : "取消拉黑";
+    unblock.disabled = pendingPeerBlockChanges.has(ip);
+    unblock.addEventListener("click", () => requestPeerBlockChange(ip, false));
+    row.append(info, unblock);
+    list.appendChild(row);
+  }
+}
+
+function requestPeerBlockChange(ip, blocked) {
+  if (!ip || pendingPeerBlockChanges.has(ip)) return;
+  pendingPeerBlockChanges.add(ip);
+  renderBlockedPeers();
+  renderChat();
+  post({ type: "setPeerBlocked", ip, blocked });
 }
 
 function renderSidebar() {
@@ -464,7 +512,7 @@ function renderSidebar() {
     div.innerHTML = `
       <div class="item-avatar">${escapeHtml(initials(chat.name))}</div>
       <div class="item-body">
-        <div class="item-title">${isGroup ? "群聊 · " : ""}${escapeHtml(chat.name || chat.id)}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}</div>
+        <div class="item-title">${isGroup ? "群聊 · " : ""}${escapeHtml(chat.name || chat.id)}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}${!isGroup && isPeerBlocked(chat.id) ? '<span class="blocked-badge">已拉黑</span>' : ""}</div>
         <div class="chat-preview-row">
           <div class="item-sub chat-preview">${escapeHtml(lastMessage ? (lastMessage.retracted ? "撤回了一条消息" : lastMessage.type === "file" ? `文件：${lastMessage.name}` : lastMessage.text) : isGroup ? `${chat.memberCount || 0} 人` : chat.id)}</div>
           ${unread ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : ""}
@@ -509,6 +557,7 @@ function renderChat() {
     header.textContent = "选择一个会话";
     sub.textContent = "";
     $("btn-group-manage").hidden = true;
+    $("btn-peer-block").hidden = true;
     $("btn-attach").disabled = true;
     $("input").disabled = true;
     $("send").disabled = true;
@@ -517,12 +566,16 @@ function renderChat() {
   }
 
   const isGroup = state.currentChat.type === "group";
+  const peerBlocked = !isGroup && isPeerBlocked(state.currentChat.id);
   const peerOnline = isGroup || state.online.some(peer => peer.ip === state.currentChat.id);
   $("btn-group-manage").hidden = !isGroup;
-  $("btn-attach").disabled = !peerOnline;
-  $("input").disabled = !peerOnline;
-  $("send").disabled = !peerOnline;
-  $("input").placeholder = peerOnline ? "输入消息..." : "对方离线，暂时无法发送";
+  $("btn-peer-block").hidden = isGroup;
+  $("btn-peer-block").textContent = peerBlocked ? "取消拉黑" : "拉黑";
+  $("btn-peer-block").disabled = pendingPeerBlockChanges.has(state.currentChat.id);
+  $("btn-attach").disabled = !peerOnline || peerBlocked;
+  $("input").disabled = !peerOnline || peerBlocked;
+  $("send").disabled = !peerOnline || peerBlocked;
+  $("input").placeholder = peerBlocked ? "已拉黑此设备" : peerOnline ? "输入消息..." : "对方离线，暂时无法发送";
   header.textContent =
     (isGroup ? "群聊 · " : "私聊 · ") +
     (state.currentChat.name || state.currentChat.id.slice(0, 16));
@@ -540,12 +593,26 @@ function renderChat() {
       continue;
     }
     const meta = m.senderName || (m.me ? (state.displayName || "我") : peerName(m.from));
-    if (m.type === "file") {
-      const size = formatFileSize(m.size || 0);
+    const group = state.currentChat.type === "group"
+      ? state.groups.find(item => item.groupId === state.currentChat.id) : null;
+    const showOwnerBadge = Boolean(group && m.from === group.owner);
+    const addMeta = parent => {
       const metaElement = document.createElement("div");
       metaElement.className = "meta";
-      metaElement.textContent = meta;
-      div.appendChild(metaElement);
+      const sender = document.createElement("span");
+      sender.textContent = meta;
+      metaElement.appendChild(sender);
+      if (showOwnerBadge) {
+        const ownerBadge = document.createElement("span");
+        ownerBadge.className = "owner-badge";
+        ownerBadge.textContent = "群主";
+        metaElement.appendChild(ownerBadge);
+      }
+      parent.appendChild(metaElement);
+    };
+    if (m.type === "file") {
+      const size = formatFileSize(m.size || 0);
+      addMeta(div);
 
       const fileDetails = document.createElement("div");
       fileDetails.className = "file-message";
@@ -572,7 +639,10 @@ function renderChat() {
       }
       div.appendChild(fileDetails);
     } else {
-      div.innerHTML = `<div class="meta">${escapeHtml(meta)}</div>${escapeHtml(m.text)}`;
+      addMeta(div);
+      const text = document.createElement("div");
+      text.textContent = m.text;
+      div.appendChild(text);
     }
     if (m.me && m.type !== "file" && m.id && m.retractUntil > Date.now()) {
       const retract = document.createElement("button");
@@ -792,6 +862,11 @@ $("btn-intro-preview").addEventListener("click", () => {
   $("dialog-settings").close();
   showFirstRunIntro(true);
 });
+$("btn-check-updates").addEventListener("click", () => {
+  updateCheckWasManual = true;
+  $("btn-check-updates").disabled = true;
+  post({ type: "checkForUpdates" });
+});
 $("first-run-intro").addEventListener("keydown", event => {
   if (event.key === "Tab") {
     event.preventDefault();
@@ -835,6 +910,11 @@ function activateAfterHistoryLoad() {
   if (legacyHistoryPending) persistChatState();
   post({ type: "historyReady" });
   render();
+  if (!updateCheckStarted) {
+    updateCheckStarted = true;
+    updateCheckWasManual = false;
+    post({ type: "checkForUpdates" });
+  }
 }
 
 function setLockScreenVisible(visible) {
@@ -1015,6 +1095,11 @@ $("btn-group-manage").onclick = () => {
   renderGroupManager();
   $("dialog-manage-group").showModal();
 };
+$("btn-peer-block").addEventListener("click", () => {
+  const chat = state.currentChat;
+  if (!chat || chat.type !== "peer") return;
+  requestPeerBlockChange(chat.id, !isPeerBlocked(chat.id));
+});
 $("btn-manage-cancel").onclick = () => $("dialog-manage-group").close();
 $("btn-manage-rename").onclick = () => {
   const name = $("manage-group-name").value.trim();
@@ -1054,9 +1139,11 @@ function openSettings() {
   $("setting-app-lock-current").value = "";
   $("setting-app-lock-password").value = "";
   $("setting-app-lock-confirm").value = "";
+  $("app-version").textContent = `当前版本：${state.version || "加载中"}`;
   $("setting-app-lock-current").hidden = !appLockEnabled;
   $("app-lock-fields").hidden = !appLockEnabled;
   updateSettingsIpBox();
+  renderBlockedPeers();
   $("dialog-settings").showModal();
   post({ type: "getState" });
 }
@@ -1275,6 +1362,10 @@ $("send").onclick = () => {
   const text = $("input").value.trim();
   if (!text || !state.currentChat) return;
   if (state.currentChat.type === "peer") {
+    if (isPeerBlocked(state.currentChat.id)) {
+      toast("已拉黑此设备，无法发送消息");
+      return;
+    }
     if (!state.online.some(peer => peer.ip === state.currentChat.id)) {
       toast("对方当前离线，消息未发送");
       return;
@@ -1379,8 +1470,17 @@ function handleMessage(e) {
         clearTimeout(localIpRefreshTimer);
         localIpRefreshTimer = null;
       }
-      if (msg.displayName && !profileInitialized) state.displayName = msg.displayName;
+      if (msg.displayName && msg.displayName !== state.displayName) {
+        state.displayName = msg.displayName;
+        if (profileInitialized) localStorage.setItem("lanchat.displayName", msg.displayName);
+        if (!$("dialog-settings").open) $("settings-name").value = msg.displayName;
+      }
       state.online = msg.online || [];
+      if (typeof msg.version === "string") {
+        state.version = msg.version;
+        $("app-version").textContent = `当前版本：${msg.version}`;
+      }
+      state.blockedPeers = Array.isArray(msg.blockedPeers) ? msg.blockedPeers : state.blockedPeers;
       state.groups = msg.groups || [];
       nativeStateLoaded = true;
       state.pendingInvites = msg.pendingInvites || [];
@@ -1431,14 +1531,32 @@ function handleMessage(e) {
       }
       if ($("dialog-manage-group").open) renderGroupManager();
       render();
+      renderBlockedPeers();
       if (state.currentChat && chatKey(state.currentChat) !== chatKey(previousChat)) {
         requestAnimationFrame(() => $("input").focus());
       }
       break;
       }
+    case "peerBlockResult": {
+      pendingPeerBlockChanges.delete(msg.ip);
+      if (msg.ok) {
+        state.blockedPeers = msg.blocked
+          ? Array.from(new Set([...state.blockedPeers, msg.ip]))
+          : state.blockedPeers.filter(ip => ip !== msg.ip);
+        renderSidebar();
+        renderChat();
+        renderBlockedPeers();
+      } else {
+        toast("黑名单保存失败");
+        renderChat();
+        renderBlockedPeers();
+      }
+      break;
+    }
 
     case "privateMessage":
       {
+        if (isPeerBlocked(msg.from)) break;
         const chat = { type: "peer", id: msg.from, name: peerName(msg.from) };
         const incoming = {
           from: msg.from,
@@ -1450,6 +1568,7 @@ function handleMessage(e) {
       }
       break;
     case "privateMessageId": {
+      if (isPeerBlocked(msg.from)) break;
       const messages = state.messages[`peer:${msg.from}`] || [];
       const message = [...messages].reverse().find(item =>
         item.from === msg.from && item.legacyMessageIdPending);
@@ -1476,6 +1595,7 @@ function handleMessage(e) {
       break;
 
     case "groupMessage": {
+      if (isPeerBlocked(msg.from)) break;
       const me = msg.me === true || state.localIps.includes(msg.from);
       const g = state.groups.find(x => x.groupId === msg.groupId);
       const chat = { type: "group", id: msg.groupId, name: g ? g.name : msg.groupId };
@@ -1528,6 +1648,7 @@ function handleMessage(e) {
     }
 
     case "fileOffer": {
+      if (isPeerBlocked(msg.from)) break;
       queueIncomingFileOffer(msg);
       break;
     }
@@ -1583,6 +1704,35 @@ function handleMessage(e) {
       toast(msg.message || "群聊操作失败");
       break;
 
+    case "profileNameConflict":
+      state.displayName = msg.displayName || state.displayName;
+      $("settings-name").value = state.displayName;
+      localStorage.setItem("lanchat.displayName", state.displayName);
+      toast("局域网内已有设备使用此名称，请换一个名称");
+      break;
+    case "updateDownloading":
+      $("app-version").textContent = `当前版本：${state.version} · 正在下载 ${msg.latestVersion}`;
+      $("btn-check-updates").disabled = true;
+      break;
+    case "updateRestarting":
+      $("app-version").textContent = `当前版本：${state.version} · 正在更新到 ${msg.latestVersion}，即将重启`;
+      $("btn-check-updates").disabled = true;
+      break;
+    case "updateCheckResult":
+      $("btn-check-updates").disabled = false;
+      if (msg.currentVersion) {
+        state.version = msg.currentVersion;
+        $("app-version").textContent = `当前版本：${msg.currentVersion}`;
+      }
+      if (msg.latestVersion && msg.status !== "当前已是最新版本") {
+        $("app-version").textContent =
+          `当前版本：${msg.currentVersion} · 最新版本：${msg.latestVersion} · ${msg.status}`;
+      } else {
+        $("app-version").textContent = `${msg.status || "版本检查完成"} · ${state.version}`;
+      }
+      if (updateCheckWasManual) toast(msg.status || "版本检查完成");
+      updateCheckWasManual = false;
+      break;
     case "sendFailed":
       {
         const pending = pendingPrivateMessages.get(msg.messageId);

@@ -10,7 +10,7 @@ g++ -std=c++17 -O2 -msse4.2 -mwindows ^
   src\main.cpp ^
   -static-libgcc -static-libstdc++ ^
   -L"%SODIUM%\lib" ^
-  -lole32 -luuid -lws2_32 -liphlpapi -luser32 -lgdi32 -lshell32 -lshlwapi -lcrypt32 ^
+  -lole32 -luuid -lws2_32 -liphlpapi -luser32 -lgdi32 -lshell32 -lshlwapi -lcrypt32 -lwinhttp -lbcrypt ^
   "%SODIUM%\lib\libsodium.a" ^
   -o lanchat.exe
 

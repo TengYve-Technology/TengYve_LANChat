@@ -269,9 +269,13 @@ int main() {
 #include <iphlpapi.h>
 #include <objbase.h>
 #include <shlwapi.h>
+#include <shellapi.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 
 #include "discovery.h"
 #include "crypto.h"
+#include "version.h"
 #include "webchat_bridge.h"
 
 #include <algorithm>
@@ -327,6 +331,7 @@ static std::atomic<bool> g_networkStarted{false};
 static bool g_appLockConfigError = false;
 static std::string g_appLockHash;
 static std::mutex g_historyPersistMutex;
+static std::atomic<bool> g_updateCheckRunning{false};
 static SOCKET g_listenSock = INVALID_SOCKET;
 static std::thread g_acceptThread;
 
@@ -814,11 +819,25 @@ struct Group {
 static std::mutex g_groupMutex;
 static std::mutex g_groupPersistMutex;
 static std::unordered_map<std::string, Group> g_groups;
+static std::mutex g_blockedPeersMutex;
+static std::unordered_set<std::string> g_blockedPeers;
 static std::wstring getExeDirW();
 static bool persistGroups();
 static bool loadGroups();
+static bool persistBlockedPeers();
+static bool loadBlockedPeers();
 static bool persistNotificationPreference(bool enabled);
 static bool loadNotificationPreference();
+
+static bool isPeerBlocked(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(g_blockedPeersMutex);
+    return g_blockedPeers.find(ip) != g_blockedPeers.end();
+}
+
+static std::vector<std::string> blockedPeersSnapshot() {
+    std::lock_guard<std::mutex> lock(g_blockedPeersMutex);
+    return {g_blockedPeers.begin(), g_blockedPeers.end()};
+}
 
 struct PendingInvite {
     std::string inviteId;
@@ -1041,6 +1060,417 @@ static bool hasKey(const std::string& json, const char* key) {
     return json.find(std::string("\"") + key + "\"") != std::string::npos;
 }
 
+static std::string findJsonObjectByStringField(const std::string& json,
+                                               const std::string& key,
+                                               const std::string& expected) {
+    const std::string token = "\"" + key + "\"";
+    size_t searchFrom = 0;
+    while ((searchFrom = json.find(token, searchFrom)) != std::string::npos) {
+        size_t objectStart = json.rfind('{', searchFrom);
+        if (objectStart == std::string::npos) return {};
+        size_t cursor = searchFrom + token.size();
+        while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) ++cursor;
+        if (cursor >= json.size() || json[cursor++] != ':') {
+            searchFrom += token.size();
+            continue;
+        }
+        while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor]))) ++cursor;
+        if (cursor >= json.size() || json[cursor++] != '"') {
+            searchFrom += token.size();
+            continue;
+        }
+        const size_t valueStart = cursor;
+        bool escaped = false;
+        while (cursor < json.size()) {
+            const char ch = json[cursor];
+            if (!escaped && ch == '"') break;
+            if (!escaped && ch == '\\') escaped = true;
+            else escaped = false;
+            ++cursor;
+        }
+        if (cursor >= json.size()) return {};
+        if (json.substr(valueStart, cursor - valueStart) != expected) {
+            searchFrom += token.size();
+            continue;
+        }
+
+        int depth = 0;
+        bool inString = false;
+        escaped = false;
+        for (size_t end = objectStart; end < json.size(); ++end) {
+            const char ch = json[end];
+            if (inString) {
+                if (!escaped && ch == '"') inString = false;
+                if (!escaped && ch == '\\') escaped = true;
+                else escaped = false;
+                continue;
+            }
+            if (ch == '"') inString = true;
+            else if (ch == '{') ++depth;
+            else if (ch == '}' && --depth == 0) return json.substr(objectStart, end - objectStart + 1);
+        }
+        return {};
+    }
+    return {};
+}
+
+static bool parseVersion(const std::string& version, std::array<uint64_t, 3>& parts) {
+    std::string value = version;
+    if (!value.empty() && (value[0] == 'v' || value[0] == 'V')) value.erase(value.begin());
+    parts = {0, 0, 0};
+    size_t start = 0;
+    for (size_t index = 0; index < parts.size(); ++index) {
+        const size_t dot = value.find('.', start);
+        const size_t end = dot == std::string::npos ? value.size() : dot;
+        if (end == start) return false;
+        uint64_t part = 0;
+        for (size_t i = start; i < end; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(value[i]);
+            if (!std::isdigit(ch) || part > (UINT64_MAX - (ch - '0')) / 10) return false;
+            part = part * 10 + (ch - '0');
+        }
+        parts[index] = part;
+        if (dot == std::string::npos) return index >= 1;
+        start = dot + 1;
+    }
+    return false;
+}
+
+static int compareVersions(const std::array<uint64_t, 3>& left,
+                           const std::array<uint64_t, 3>& right) {
+    for (size_t i = 0; i < left.size(); ++i) {
+        if (left[i] < right[i]) return -1;
+        if (left[i] > right[i]) return 1;
+    }
+    return 0;
+}
+
+static bool httpGet(const std::string& url, size_t maxBytes,
+                    std::vector<unsigned char>& output, DWORD& statusCode) {
+    statusCode = 0;
+    output.clear();
+    const std::wstring wideUrl = utf8ToWide(url);
+    if (wideUrl.empty()) return false;
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = static_cast<DWORD>(-1);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (!WinHttpCrackUrl(wideUrl.c_str(), static_cast<DWORD>(wideUrl.size()), 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS) return false;
+
+    const std::wstring agent = std::wstring(L"LANChat/") + utf8ToWide(LANCHAT_VERSION);
+    HINTERNET session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return false;
+    WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+    HINTERNET connection = WinHttpConnect(session, parts.lpszHostName,
+                                          parts.nPort, 0);
+    if (!connection) {
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    if (path.empty()) path = L"/";
+    HINTERNET request = WinHttpOpenRequest(connection, L"GET", path.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!request) {
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+    bool ok = WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
+        WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(request, nullptr);
+    if (ok) {
+        DWORD statusSize = sizeof(statusCode);
+        ok = WinHttpQueryHeaders(request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
+            WINHTTP_NO_HEADER_INDEX) != FALSE;
+    }
+    while (ok && statusCode == HTTP_STATUS_OK) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available)) {
+            ok = false;
+            break;
+        }
+        if (!available) break;
+        if (available > maxBytes - output.size()) {
+            ok = false;
+            break;
+        }
+        const size_t offset = output.size();
+        output.resize(offset + available);
+        DWORD read = 0;
+        if (!WinHttpReadData(request, output.data() + offset, available, &read) ||
+            read == 0) {
+            ok = false;
+            break;
+        }
+        output.resize(offset + read);
+    }
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+static std::string sha256Hex(const std::vector<unsigned char>& data) {
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+        return {};
+    if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0) {
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        return {};
+    }
+    bool ok = true;
+    for (size_t offset = 0; offset < data.size();) {
+        const ULONG count = static_cast<ULONG>(
+            std::min<size_t>(data.size() - offset, std::numeric_limits<ULONG>::max()));
+        if (BCryptHashData(hash, const_cast<PUCHAR>(data.data() + offset), count, 0) < 0) {
+            ok = false;
+            break;
+        }
+        offset += count;
+    }
+    std::array<unsigned char, 32> digest{};
+    if (ok && BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) < 0)
+        ok = false;
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (!ok) return {};
+    static const char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(digest.size() * 2);
+    for (unsigned char byte : digest) {
+        hex.push_back(digits[byte >> 4]);
+        hex.push_back(digits[byte & 0x0f]);
+    }
+    return hex;
+}
+
+static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
+                                    const std::filesystem::path& appPath) {
+    auto quotePowerShell = [](const std::wstring& value) {
+        std::wstring result = L"'";
+        for (wchar_t ch : value) {
+            if (ch == L'\'') result += L"''";
+            else result.push_back(ch);
+        }
+        result.push_back(L'\'');
+        return result;
+    };
+    const std::filesystem::path installDirectory = appPath.parent_path();
+    const DWORD parentProcessId = GetCurrentProcessId();
+    std::wstring script =
+        L"$ErrorActionPreference='Stop';"
+        L"$root=" + quotePowerShell(installDirectory.wstring()) + L";"
+        L"$archive=" + quotePowerShell(archivePath.wstring()) + L";"
+        L"$pidToWait=" + std::to_wstring(parentProcessId) + L";"
+        L"$stage=Join-Path $root ('.lanchat-update-'+$pidToWait);"
+        L"$backupSuffix='.lanchat-backup-'+$pidToWait;"
+        L"$records=New-Object System.Collections.Generic.List[object];"
+        L"try {"
+        L"$parent=[Diagnostics.Process]::GetProcessById($pidToWait);"
+        L"if(-not $parent.WaitForExit(120000)){throw 'Timed out waiting for LAN Chat to close'};"
+        L"Add-Type -AssemblyName System.IO.Compression.FileSystem;"
+        L"if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath $stage -Recurse -Force};"
+        L"[void][IO.Directory]::CreateDirectory($stage);"
+        L"$zip=[IO.Compression.ZipFile]::OpenRead($archive);"
+        L"try { foreach($entry in $zip.Entries){"
+        L"$relative=$entry.FullName.Replace('\\','/');"
+        L"if($relative.StartsWith('/') -or $relative -match '(^|/)\\.\\.(/|$)' -or $relative -match '^[A-Za-z]:'){throw 'Unsafe path in update archive'};"
+        L"$unixMode=($entry.ExternalAttributes -shr 16) -band 61440;"
+        L"if($unixMode -eq 40960){throw 'Symbolic links are not allowed in update archives'}"
+        L"} } finally {$zip.Dispose()};"
+        L"[IO.Compression.ZipFile]::ExtractToDirectory($archive,$stage);"
+        L"$exe=Get-ChildItem -LiteralPath $stage -Filter 'lanchat.exe' -File -Recurse;"
+        L"if($exe.Count -ne 1){throw 'Update archive must contain exactly one lanchat.exe'};"
+        L"$packageRoot=$exe[0].Directory.FullName;"
+        L"$protected=@('app-lock.dat','chat-history.dat','groups.dat','notifications.dat','blocked-peers.dat');"
+        L"$files=Get-ChildItem -LiteralPath $packageRoot -File -Recurse;"
+        L"foreach($file in $files){"
+        L"$relative=$file.FullName.Substring($packageRoot.Length).TrimStart([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar);"
+        L"$parts=$relative -split '[\\\\/]';"
+        L"if($parts | Where-Object {$_ -in @('webview_data','webview_toasts','.git')}){continue};"
+        L"if($parts.Count -eq 1 -and $protected -contains $parts[0]){continue};"
+        L"$target=Join-Path $root $relative;"
+        L"$targetFull=[IO.Path]::GetFullPath($target);"
+        L"if(-not $targetFull.StartsWith([IO.Path]::GetFullPath($root).TrimEnd('\\')+'\\',[StringComparison]::OrdinalIgnoreCase)){throw 'Update path escapes install directory'};"
+        L"$parentDir=[IO.Path]::GetDirectoryName($targetFull);"
+        L"[void][IO.Directory]::CreateDirectory($parentDir);"
+        L"$backup=$targetFull+$backupSuffix;"
+        L"$hadBackup=Test-Path -LiteralPath $targetFull;"
+        L"if($hadBackup){Move-Item -LiteralPath $targetFull -Destination $backup -Force};"
+        L"$record=[pscustomobject]@{Target=$targetFull;Backup=$backup;HadBackup=$hadBackup;Installed=$false};"
+        L"$records.Add($record);"
+        L"Move-Item -LiteralPath $file.FullName -Destination $targetFull -Force;"
+        L"$record.Installed=$true"
+        L"};"
+        L"Start-Process -FilePath " + quotePowerShell(appPath.wstring()) +
+        L" -WorkingDirectory $root;"
+        L"foreach($record in $records){if($record.HadBackup){Remove-Item -LiteralPath $record.Backup -Force -ErrorAction SilentlyContinue}};"
+        L"Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue;"
+        L"Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue"
+        L"} catch {"
+        L"for($i=$records.Count-1;$i -ge 0;$i--){$record=$records[$i];"
+        L"if($record.Installed){Remove-Item -LiteralPath $record.Target -Force -ErrorAction SilentlyContinue};"
+        L"if($record.HadBackup -and (Test-Path -LiteralPath $record.Backup)){Move-Item -LiteralPath $record.Backup -Destination $record.Target -Force -ErrorAction SilentlyContinue}};"
+        L"Add-Type -AssemblyName System.Windows.Forms;"
+        L"[void][Windows.Forms.MessageBox]::Show(('LAN Chat 更新失败：'+$_.Exception.Message),'LAN Chat 更新失败','OK','Error');"
+        L"Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue"
+        L"}";
+
+    const std::vector<unsigned char> scriptBytes(
+        reinterpret_cast<const unsigned char*>(script.data()),
+        reinterpret_cast<const unsigned char*>(script.data()) + script.size() * sizeof(wchar_t));
+    DWORD encodedLength = 0;
+    if (!CryptBinaryToStringW(scriptBytes.data(), static_cast<DWORD>(scriptBytes.size()),
+            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &encodedLength)) return false;
+    std::wstring encoded(encodedLength, L'\0');
+    if (!CryptBinaryToStringW(scriptBytes.data(), static_cast<DWORD>(scriptBytes.size()),
+            CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &encoded[0], &encodedLength)) return false;
+    while (!encoded.empty() && encoded.back() == L'\0') encoded.pop_back();
+
+    wchar_t systemDirectory[MAX_PATH]{};
+    const UINT systemLength = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+    if (!systemLength || systemLength >= MAX_PATH) return false;
+    std::filesystem::path powershellPath(systemDirectory);
+    powershellPath /= L"WindowsPowerShell\\v1.0\\powershell.exe";
+    std::wstring commandLine = L"\"" + powershellPath.wstring() +
+        L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand \"" +
+        encoded + L"\"";
+    std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+    mutableCommand.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(powershellPath.c_str(), mutableCommand.data(), nullptr, nullptr,
+                        FALSE, CREATE_NO_WINDOW, nullptr, installDirectory.c_str(),
+                        &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+static void checkForLatestUpdate() {
+    bool expected = false;
+    if (!g_updateCheckRunning.compare_exchange_strong(expected, true)) return;
+    std::thread([] {
+        const std::string currentVersion = LANCHAT_VERSION;
+        auto finish = [&] { g_updateCheckRunning.store(false); };
+        auto report = [&](const std::string& latest, const std::string& status) {
+            g_bridge.sendToJs("{\"type\":\"updateCheckResult\",\"currentVersion\":\"" +
+                jsonEscape(currentVersion) + "\",\"latestVersion\":\"" +
+                jsonEscape(latest) + "\",\"status\":\"" + jsonEscape(status) + "\"}");
+        };
+        std::vector<unsigned char> response;
+        DWORD statusCode = 0;
+        if (!httpGet("https://api.github.com/repos/TengYve-Technology/"
+                     "TengYve_LANChat/releases/latest", 4 * 1024 * 1024,
+                     response, statusCode)) {
+            report("", "无法连接 GitHub，请稍后重试");
+            finish();
+            return;
+        }
+        if (statusCode == HTTP_STATUS_NOT_FOUND) {
+            report("", "仓库暂未发布 Release");
+            finish();
+            return;
+        }
+        if (statusCode != HTTP_STATUS_OK) {
+            report("", "GitHub Release 检查失败");
+            finish();
+            return;
+        }
+        const std::string release(response.begin(), response.end());
+        const std::string latestVersion = getStr(release, "tag_name");
+        std::array<uint64_t, 3> currentParts{}, latestParts{};
+        if (latestVersion.empty() || !parseVersion(currentVersion, currentParts) ||
+            !parseVersion(latestVersion, latestParts)) {
+            report(latestVersion, "Release 版本号格式无效");
+            finish();
+            return;
+        }
+        const int versionOrder = compareVersions(latestParts, currentParts);
+        if (versionOrder == 0) {
+            report(latestVersion, "当前已是最新版本");
+            finish();
+            return;
+        }
+        if (versionOrder < 0) {
+            report(latestVersion, "当前版本高于最新公开 Release");
+            finish();
+            return;
+        }
+
+        const std::string asset = findJsonObjectByStringField(release, "name", "lanchat.zip");
+        const std::string assetUrl = getStr(asset, "browser_download_url");
+        const std::string digest = getStr(asset, "digest");
+        constexpr char assetPrefix[] =
+            "https://github.com/TengYve-Technology/TengYve_LANChat/releases/download/";
+        if (asset.empty() || assetUrl.rfind(assetPrefix, 0) != 0 ||
+            digest.rfind("sha256:", 0) != 0 || digest.size() != 71) {
+            report(latestVersion, "Release 缺少可验证的 lanchat.zip SHA-256，已跳过自动更新");
+            finish();
+            return;
+        }
+        const std::string expectedHash = digest.substr(7);
+        if (!std::all_of(expectedHash.begin(), expectedHash.end(), [](unsigned char ch) {
+                return std::isxdigit(ch) != 0;
+            })) {
+            report(latestVersion, "Release SHA-256 格式无效，已跳过自动更新");
+            finish();
+            return;
+        }
+
+        g_bridge.sendToJs("{\"type\":\"updateDownloading\",\"latestVersion\":\"" +
+            jsonEscape(latestVersion) + "\"}");
+        std::vector<unsigned char> binary;
+        DWORD assetStatus = 0;
+        if (!httpGet(assetUrl, 256ull * 1024 * 1024, binary, assetStatus) ||
+            assetStatus != HTTP_STATUS_OK || binary.empty() ||
+            _stricmp(sha256Hex(binary).c_str(), expectedHash.c_str()) != 0) {
+            report(latestVersion, "更新下载或 SHA-256 校验失败");
+            finish();
+            return;
+        }
+        wchar_t currentPath[MAX_PATH]{};
+        const DWORD pathLength = GetModuleFileNameW(nullptr, currentPath, MAX_PATH);
+        if (!pathLength || pathLength >= MAX_PATH) {
+            report(latestVersion, "无法获取应用程序路径");
+            finish();
+            return;
+        }
+        const std::filesystem::path appPath(currentPath);
+        std::filesystem::path updatePath = appPath;
+        updatePath += L".update.zip";
+        {
+            std::ofstream out(updatePath, std::ios::binary | std::ios::trunc);
+            if (!out || !out.write(reinterpret_cast<const char*>(binary.data()),
+                                   static_cast<std::streamsize>(binary.size()))) {
+                report(latestVersion, "无法保存更新文件");
+                finish();
+                return;
+            }
+        }
+        if (!launchDownloadedUpdater(updatePath, appPath)) {
+            DeleteFileW(updatePath.c_str());
+            report(latestVersion, "无法启动安全更新程序");
+            finish();
+            return;
+        }
+        g_bridge.sendToJs("{\"type\":\"updateRestarting\",\"latestVersion\":\"" +
+            jsonEscape(latestVersion) + "\"}");
+        finish();
+        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+    }).detach();
+}
+
 static std::string peerMessageKey(const std::string& peerIp, const std::string& messageId) {
     return "peer:" + peerIp + ":" + messageId;
 }
@@ -1135,9 +1565,9 @@ static std::string buildStateJson() {
     }
     std::string displayName;
     {
-        std::lock_guard<std::mutex> lk(g_uiMutex);
-        displayName = g_displayName;
+        displayName = discovery_ns::get_name();
     }
+    const auto blockedPeers = blockedPeersSnapshot();
 
     std::string ipsJson;
     for (size_t i = 0; i < ips.size(); ++i) {
@@ -1194,7 +1624,14 @@ static std::string buildStateJson() {
     state += "{\"type\":\"state\"";
     state += ",\"localIps\":[" + ipsJson + "]";
     state += ",\"displayName\":\"" + jsonEscape(displayName) + "\"";
+    state += ",\"version\":\"" + std::string(LANCHAT_VERSION) + "\"";
     state += ",\"online\":[" + onlineJson + "]";
+    state += ",\"blockedPeers\":[";
+    for (size_t i = 0; i < blockedPeers.size(); ++i) {
+        if (i) state += ",";
+        state += "\"" + jsonEscape(blockedPeers[i]) + "\"";
+    }
+    state += "]";
     state += ",\"groups\":[" + groupsJson + "]";
     state += ",\"pendingInvites\":[" + invitesJson + "]}";
     return state;
@@ -1272,7 +1709,7 @@ static void broadcastGroupMessage(const Group& g, const std::string& text,
     for (const auto& ip : g.members) {
         bool isSelf = false;
         for (auto& lip : localIps) if (lip == ip) { isSelf = true; break; }
-        if (isSelf) continue;
+        if (isSelf || isPeerBlocked(ip)) continue;
         sendEncryptedToIp(ip, 0x22, payload);
     }
 }
@@ -1284,7 +1721,8 @@ static void broadcastGroupRetraction(const Group& group, const std::string& from
         "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}";
     const auto localIps = getLocalIps();
     for (const auto& memberIp : group.members) {
-        if (std::find(localIps.begin(), localIps.end(), memberIp) != localIps.end()) continue;
+        if (std::find(localIps.begin(), localIps.end(), memberIp) != localIps.end() ||
+            isPeerBlocked(memberIp)) continue;
         sendEncryptedToIp(memberIp, 0x24, payload);
     }
 }
@@ -1890,6 +2328,10 @@ static void handleSendFileOffer(const std::string& json) {
 
     std::vector<std::string> targets;
     if (chatType == "peer") {
+        if (isPeerBlocked(chatId)) {
+            notifyFileOfferReady(fileId, 0);
+            return;
+        }
         targets.push_back(chatId);
     } else {
         std::lock_guard<std::mutex> lk(g_groupMutex);
@@ -1903,6 +2345,7 @@ static void handleSendFileOffer(const std::string& json) {
             if (member) {
                 for (const auto& ip : group->second.members) {
                     if (std::find(localIps.begin(), localIps.end(), ip) == localIps.end() &&
+                        !isPeerBlocked(ip) &&
                         std::find(targets.begin(), targets.end(), ip) == targets.end()) {
                         targets.push_back(ip);
                     }
@@ -1976,6 +2419,8 @@ static void handleSendFileChunk(const std::string& json) {
             offer->second.expiresAt = GetTickCount64() + FILE_OFFER_RETENTION_MS;
         }
     }
+    targets.erase(std::remove_if(targets.begin(), targets.end(),
+        [](const std::string& ip) { return isPeerBlocked(ip); }), targets.end());
     valid = valid && !targets.empty();
 
     std::vector<unsigned char> decoded;
@@ -2046,6 +2491,7 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
         printf("[%s] type=0x%02x %s\n", session->ip.c_str(), type, plain.c_str());
         fflush(stdout);
 
+        if (isPeerBlocked(session->ip)) continue;
         if (type == 0x10) {
             pushPrivateMessage(session->ip, plain, "");
             queueDesktopNotification(peerNotificationName(session->ip), plain);
@@ -2613,11 +3059,22 @@ static void handleJsMessage(const std::string& json) {
         pushStateToJs(true);
         return;
     }
+    if (type == "checkForUpdates") {
+        checkForLatestUpdate();
+        return;
+    }
     if (type == "setProfile") {
         std::string name = getStr(json, "name");
         if (!name.empty()) {
             if (!discovery_ns::set_name(name)) {
-                g_bridge.sendToJs("{\"type\":\"profileFailed\"}");
+                const bool conflict = discovery_ns::isValidName(name) &&
+                    !discovery_ns::nameAvailable(name);
+                if (conflict) {
+                    g_bridge.sendToJs("{\"type\":\"profileNameConflict\",\"displayName\":\"" +
+                        jsonEscape(discovery_ns::get_name()) + "\"}");
+                } else {
+                    g_bridge.sendToJs("{\"type\":\"profileFailed\"}");
+                }
                 return;
             }
             std::lock_guard<std::mutex> lk(g_uiMutex);
@@ -2626,6 +3083,35 @@ static void handleJsMessage(const std::string& json) {
             fflush(stdout);
         }
         pushStateToJs();
+        return;
+    }
+    if (type == "setPeerBlocked") {
+        const std::string ip = getStr(json, "ip");
+        const bool blocked = getBool(json, "blocked");
+        IN_ADDR address{};
+        if (inet_pton(AF_INET, ip.c_str(), &address) != 1) {
+            g_bridge.sendToJs("{\"type\":\"peerBlockResult\",\"ip\":\"" +
+                jsonEscape(ip) + "\",\"blocked\":" + (blocked ? "true" : "false") +
+                ",\"ok\":false}");
+            return;
+        }
+        bool wasBlocked = false;
+        {
+            std::lock_guard<std::mutex> lock(g_blockedPeersMutex);
+            wasBlocked = g_blockedPeers.find(ip) != g_blockedPeers.end();
+            if (blocked) g_blockedPeers.insert(ip);
+            else g_blockedPeers.erase(ip);
+        }
+        const bool persisted = persistBlockedPeers();
+        if (!persisted) {
+            std::lock_guard<std::mutex> lock(g_blockedPeersMutex);
+            if (wasBlocked) g_blockedPeers.insert(ip);
+            else g_blockedPeers.erase(ip);
+        }
+        g_bridge.sendToJs("{\"type\":\"peerBlockResult\",\"ip\":\"" +
+            jsonEscape(ip) + "\",\"blocked\":" + (blocked ? "true" : "false") +
+            ",\"ok\":" + (persisted ? "true}" : "false}"));
+        if (persisted) pushStateToJs(true);
         return;
     }
     if (type == "setNotificationPreference") {
@@ -2739,7 +3225,7 @@ static void handleJsMessage(const std::string& json) {
         std::string text = getStr(json, "text");
         const std::string messageId = getStr(json, "messageId");
         const std::string key = peerMessageKey(to, messageId);
-        const bool messageSent = !to.empty() && !text.empty() &&
+        const bool messageSent = !to.empty() && !isPeerBlocked(to) && !text.empty() &&
             sendEncryptedToIp(to, 0x10, text);
         const bool retractable = messageSent && !messageId.empty() &&
             sendEncryptedToIp(to, 0x12,
@@ -2946,6 +3432,55 @@ static bool loadGroups() {
     }
     printf("[groups] restored %zu group(s)\n", count);
     fflush(stdout);
+    return true;
+}
+
+static std::filesystem::path blockedPeersFilePath() {
+    return std::filesystem::path(getExeDirW()) / L"blocked-peers.dat";
+}
+
+static bool persistBlockedPeers() {
+    const auto peers = blockedPeersSnapshot();
+    const auto path = blockedPeersFilePath();
+    auto temporaryPath = path;
+    temporaryPath += L".tmp";
+    std::ofstream out(temporaryPath, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << "LANCHAT_BLOCKED_PEERS_V1\n" << peers.size() << '\n';
+    for (const auto& ip : peers) out << std::quoted(ip) << '\n';
+    out.flush();
+    if (!out) return false;
+    out.close();
+    return MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+static bool loadBlockedPeers() {
+    std::ifstream in(blockedPeersFilePath(), std::ios::binary);
+    if (!in) return true;
+    std::string magic;
+    size_t count = 0;
+    if (!(in >> magic >> count) || magic != "LANCHAT_BLOCKED_PEERS_V1" || count > 10000) {
+        printf("[blocklist] invalid persistence file\n");
+        fflush(stdout);
+        return false;
+    }
+    std::unordered_set<std::string> restored;
+    for (size_t i = 0; i < count; ++i) {
+        std::string ip;
+        in >> std::quoted(ip);
+        IN_ADDR address{};
+        if (!in || inet_pton(AF_INET, ip.c_str(), &address) != 1) {
+            printf("[blocklist] invalid peer entry\n");
+            fflush(stdout);
+            return false;
+        }
+        restored.insert(std::move(ip));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_blockedPeersMutex);
+        g_blockedPeers = std::move(restored);
+    }
     return true;
 }
 
@@ -3252,6 +3787,7 @@ static int runApplication() {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { printf("[net] WSAStartup failed\n"); return 1; }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     loadGroups();
+    loadBlockedPeers();
     loadNotificationPreference();
 
     // 窗口 + WebView
