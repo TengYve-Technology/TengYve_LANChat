@@ -182,9 +182,9 @@
     <h3 class="dialog-title">设置</h3>
     <div class="dialog-content">
       <label class="settings-label" for="settings-name">显示名称</label>
-      <input class="dialog-input" id="settings-name" type="text" maxlength="64">
+      <input class="dialog-input" id="settings-name" type="text" maxlength="64" autocomplete="nickname">
       <div class="settings-row">
-        <span class="settings-hint">名称会通过 UDP 广播给局域网内设备</span>
+        <span class="settings-hint">仅允许中文、英文字母、数字和空格；名称会广播给局域网设备</span>
         <button class="text-btn" id="btn-reset-name">恢复默认名</button>
       </div>
       <label class="settings-label">本机 IP 地址</label>

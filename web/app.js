@@ -467,11 +467,11 @@ function persistChatState() {
 }
 
 function defaultName() {
-  return "User-" + Math.random().toString(36).slice(2, 6);
+  return "User " + Math.random().toString(36).slice(2, 6);
 }
 function machineDefaultName() {
   const localIp = state.localIps[0];
-  return localIp ? "User-" + localIp.split(".").pop() : defaultName();
+  return localIp ? "User " + localIp.split(".").pop() : defaultName();
 }
 function peerName(ip) {
   if (state.localIps.includes(ip)) return state.displayName || "我";
@@ -480,6 +480,15 @@ function peerName(ip) {
 }
 function isPeerBlocked(ip) {
   return state.blockedPeers.includes(ip);
+}
+function isValidDisplayName(value) {
+  const name = String(value || "").trim();
+  const allowedCharacters =
+    /^[A-Za-z0-9\u3007\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}\u{30000}-\u{323AF} ]+$/u;
+  const hasNameCharacter =
+    /[A-Za-z0-9\u3007\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}\u{30000}-\u{323AF}]/u;
+  return Array.from(name).length <= 64 &&
+    allowedCharacters.test(name) && hasNameCharacter.test(name);
 }
 function compareAppVersions(left, right) {
   const parse = value => {
@@ -1045,9 +1054,11 @@ function activateAfterHistoryLoad() {
   post({ type: "setAnimationSpeed", speed: String(animationSpeed) });
   const savedName = localStorage.getItem("lanchat.displayName");
   if (savedName) {
-    state.displayName = savedName;
+    state.displayName = isValidDisplayName(savedName) ? savedName : defaultName();
     profileInitialized = true;
-    post({ type: "setProfile", name: savedName });
+    localStorage.setItem("lanchat.displayName", state.displayName);
+    post({ type: "setProfile", name: state.displayName });
+    if (state.displayName !== savedName) toast("旧显示名称含不支持的字符，已替换");
   }
   if (legacyHistoryPending) persistChatState();
   post({ type: "historyReady" });
@@ -1337,7 +1348,10 @@ $("btn-reset-name").onclick = () => {
 };
 $("btn-settings-save").onclick = () => {
   const name = $("settings-name").value.trim();
-  if (!name) { toast("显示名不能为空"); return; }
+  if (!isValidDisplayName(name)) {
+    toast("显示名仅允许中文、英文字母、数字和空格");
+    return;
+  }
   const targetLockEnabled = $("setting-app-lock").checked;
   const newPassword = $("setting-app-lock-password").value;
   const confirmPassword = $("setting-app-lock-confirm").value;
@@ -1911,6 +1925,26 @@ function handleMessage(e) {
       }
       if (updateCheckWasManual) toast(msg.status || "版本检查完成");
       updateCheckWasManual = false;
+      break;
+    case "updateDownloading":
+      $("btn-check-updates").disabled = true;
+      $("btn-open-update").hidden = true;
+      $("app-version").textContent =
+        `当前版本：${state.version} · 正在下载并验证 ${msg.latestVersion}`;
+      break;
+    case "updateRestarting":
+      $("btn-check-updates").disabled = true;
+      $("btn-open-update").hidden = true;
+      $("app-version").textContent =
+        `正在安装 ${msg.latestVersion}；主程序即将关闭并由更新程序重启`;
+      break;
+    case "updateInstallFailed":
+      $("btn-check-updates").disabled = false;
+      updateDownloadUrl = typeof msg.downloadUrl === "string" ? msg.downloadUrl : "";
+      $("btn-open-update").hidden = !updateDownloadUrl;
+      $("app-version").textContent =
+        `自动更新失败：${msg.message || "未知错误"}${msg.latestVersion ? ` · 可手动下载 ${msg.latestVersion}` : ""}`;
+      toast("自动更新失败，可使用下载直链手动更新");
       break;
     case "updatePageOpenFailed":
       toast("无法打开更新页面，请检查系统浏览器设置");

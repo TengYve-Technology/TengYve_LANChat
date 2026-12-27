@@ -60,11 +60,43 @@ static uint8_t g_instanceId[16]{};
 
 static bool isValidName(const std::string& name) {
     if (name.empty() || name.size() > MAX_NAME_BYTES) return false;
-    for (unsigned char c : name) {
-        if (c < 0x20 || c == 0x7f) return false;
+    const int wideLength = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        name.data(), static_cast<int>(name.size()), nullptr, 0);
+    if (wideLength <= 0) return false;
+    std::wstring wide(static_cast<size_t>(wideLength), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
+            static_cast<int>(name.size()), &wide[0], wideLength) != wideLength) return false;
+
+    bool hasNameCharacter = false;
+    for (size_t index = 0; index < wide.size(); ++index) {
+        uint32_t codePoint = wide[index];
+        if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+            if (++index >= wide.size()) return false;
+            const uint32_t low = wide[index];
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+        } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+            return false;
+        }
+
+        const bool asciiNameCharacter =
+            (codePoint >= 'A' && codePoint <= 'Z') ||
+            (codePoint >= 'a' && codePoint <= 'z') ||
+            (codePoint >= '0' && codePoint <= '9');
+        const bool chineseCharacter =
+            codePoint == 0x3007 ||
+            (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+            (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+            (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+            (codePoint >= 0x20000 && codePoint <= 0x2fa1f) ||
+            (codePoint >= 0x30000 && codePoint <= 0x323af);
+        if (asciiNameCharacter || chineseCharacter) {
+            hasNameCharacter = true;
+        } else if (codePoint != ' ') {
+            return false;
+        }
     }
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
-                               static_cast<int>(name.size()), nullptr, 0) > 0;
+    return hasNameCharacter;
 }
 
 static std::string normalizedName(const std::string& name) {
@@ -173,7 +205,7 @@ static void recordDevice(const LegacyBeaconHeader& header, const char* nameBytes
     }
     if (!duplicateLocalName) return;
 
-    const std::string suffix = " (" + idToString(g_instanceId) + ")";
+    const std::string suffix = " " + idToString(g_instanceId);
     std::string uniqueName = name.substr(0, MAX_NAME_BYTES - suffix.size());
     while (!uniqueName.empty() && !isValidName(uniqueName)) uniqueName.pop_back();
     uniqueName += suffix;

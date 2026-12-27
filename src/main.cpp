@@ -1322,7 +1322,6 @@ static bool httpGet(const std::string& url, size_t maxBytes,
     return ok;
 }
 
-#if 0
 static std::string sha256Hex(const std::vector<unsigned char>& data) {
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -1380,23 +1379,32 @@ static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
         L"$backupSuffix='.lanchat-backup-'+$pidToWait;"
         L"$records=New-Object System.Collections.Generic.List[object];"
         L"try {"
-        L"$parent=[Diagnostics.Process]::GetProcessById($pidToWait);"
-        L"if(-not $parent.WaitForExit(120000)){throw 'Timed out waiting for LAN Chat to close'};"
+        L"$parent=$null;try{$parent=[Diagnostics.Process]::GetProcessById($pidToWait)}catch [ArgumentException]{$parent=$null};"
+        L"if($parent -and -not $parent.WaitForExit(120000)){throw 'Timed out waiting for LAN Chat to close'};"
+        L"$mainExe=Join-Path $root 'lanchat.exe';"
+        L"if(-not (Test-Path -LiteralPath $mainExe -PathType Leaf)){throw 'Could not find lanchat.exe in the installation folder'};"
         L"Add-Type -AssemblyName System.IO.Compression.FileSystem;"
         L"if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath $stage -Recurse -Force};"
         L"[void][IO.Directory]::CreateDirectory($stage);"
         L"$zip=[IO.Compression.ZipFile]::OpenRead($archive);"
+        L"$protected=@('app-lock.dat','chat-history.dat','groups.dat','notifications.dat','blocked-peers.dat');"
+        L"$exeEntries=@($zip.Entries | Where-Object { -not $_.FullName.EndsWith('/') -and [IO.Path]::GetFileName($_.FullName) -ieq 'lanchat.exe' });"
+        L"if($exeEntries.Count -ne 1){throw 'Update archive must contain exactly one lanchat.exe'};"
+        L"$exeParts=$exeEntries[0].FullName.Replace('\\','/').Split('/');"
+        L"if($exeParts.Count -lt 1 -or $exeParts.Count -gt 3){throw 'lanchat.exe may be nested at most two folders deep'};"
+        L"$packagePrefix=''; if($exeParts.Count -gt 1){$packagePrefix=($exeParts[0..($exeParts.Count-2)] -join '/')+'/'};"
         L"try { foreach($entry in $zip.Entries){"
         L"$relative=$entry.FullName.Replace('\\','/');"
         L"if($relative.StartsWith('/') -or $relative -match '(^|/)\\.\\.(/|$)' -or $relative -match '^[A-Za-z]:'){throw 'Unsafe path in update archive'};"
+        L"if($relative.Contains(':')){throw 'Alternate data stream paths are not allowed'};"
+        L"if(-not $entry.FullName.EndsWith('/') -and $protected -contains [IO.Path]::GetFileName($relative).ToLowerInvariant()){throw 'Update archive must not contain user data files'};"
         L"$unixMode=($entry.ExternalAttributes -shr 16) -band 61440;"
         L"if($unixMode -eq 40960){throw 'Symbolic links are not allowed in update archives'}"
         L"} } finally {$zip.Dispose()};"
         L"[IO.Compression.ZipFile]::ExtractToDirectory($archive,$stage);"
-        L"$exe=Get-ChildItem -LiteralPath $stage -Filter 'lanchat.exe' -File -Recurse;"
-        L"if($exe.Count -ne 1){throw 'Update archive must contain exactly one lanchat.exe'};"
-        L"$packageRoot=$exe[0].Directory.FullName;"
-        L"$protected=@('app-lock.dat','chat-history.dat','groups.dat','notifications.dat','blocked-peers.dat');"
+        L"$packageRoot=if($packagePrefix){Join-Path $stage ($packagePrefix.TrimEnd('/'))}else{$stage};"
+        L"$packageExe=Join-Path $packageRoot 'lanchat.exe';"
+        L"if(-not (Test-Path -LiteralPath $packageExe -PathType Leaf)){throw 'lanchat.exe was not extracted from the validated package'};"
         L"$files=Get-ChildItem -LiteralPath $packageRoot -File -Recurse;"
         L"foreach($file in $files){"
         L"$relative=$file.FullName.Substring($packageRoot.Length).TrimStart([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar);"
@@ -1416,7 +1424,7 @@ static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
         L"Move-Item -LiteralPath $file.FullName -Destination $targetFull -Force;"
         L"$record.Installed=$true"
         L"};"
-        L"Start-Process -FilePath " + quotePowerShell(appPath.wstring()) +
+        L"Start-Process -FilePath $mainExe" +
         L" -WorkingDirectory $root;"
         L"foreach($record in $records){if($record.HadBackup){Remove-Item -LiteralPath $record.Backup -Force -ErrorAction SilentlyContinue}};"
         L"Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue;"
@@ -1462,6 +1470,7 @@ static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
     return true;
 }
 
+#if 0
 [[maybe_unused]] static void legacyAutomaticUpdateDisabled() {
     bool expected = false;
     if (!g_updateCheckRunning.compare_exchange_strong(expected, true)) return;
@@ -1589,6 +1598,89 @@ static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
 }
 #endif
 
+static bool downloadVerifiedUpdate(const std::string& latestVersion,
+                                  const std::string& feedUrl,
+                                  const std::string& releaseAssetUrl,
+                                  std::vector<unsigned char>& binary,
+                                  std::string& failureReason) {
+    const std::string apiUrl =
+        "https://api.github.com/repos/TengYve-Technology/TengYve_LANChat/releases/tags/" +
+        latestVersion;
+    std::vector<unsigned char> metadataBytes;
+    DWORD metadataStatus = 0;
+    std::string requestFailure;
+    if (!httpGet(apiUrl, 4 * 1024 * 1024, metadataBytes, metadataStatus,
+                 &requestFailure) || metadataStatus != HTTP_STATUS_OK) {
+        failureReason = requestFailure.empty()
+            ? "GitHub Release API 返回 HTTP " + std::to_string(metadataStatus)
+            : "无法获取 Release 校验信息：" + requestFailure;
+        return false;
+    }
+
+    const std::string metadata(metadataBytes.begin(), metadataBytes.end());
+    const std::string apiTag = getStr(metadata, "tag_name");
+    std::array<uint64_t, 3> requestedParts{}, apiParts{};
+    if (!parseVersion(apiTag, apiParts) || !parseVersion(latestVersion, requestedParts) ||
+        compareVersions(apiParts, requestedParts) != 0) {
+        failureReason = "GitHub Release 校验信息与下载版本不匹配";
+        return false;
+    }
+    const std::string asset =
+        findJsonObjectByStringField(metadata, "name", "lanchat.zip");
+    const std::string assetUrl = getStr(asset, "browser_download_url");
+    const std::string digest = getStr(asset, "digest");
+    std::array<uint64_t, 3> assetParts{};
+    constexpr char releasePrefix[] =
+        "https://github.com/TengYve-Technology/TengYve_LANChat/releases/download/";
+    if (asset.empty() || assetUrl.rfind(releasePrefix, 0) != 0 ||
+        !parseVersion(versionFromReleaseUrl(assetUrl), assetParts) ||
+        compareVersions(assetParts, requestedParts) != 0 ||
+        digest.rfind("sha256:", 0) != 0 || digest.size() != 71) {
+        failureReason = "Release 未提供有效的 lanchat.zip 下载地址和 SHA-256";
+        return false;
+    }
+    const std::string expectedHash = digest.substr(7);
+    if (!std::all_of(expectedHash.begin(), expectedHash.end(), [](unsigned char ch) {
+            return std::isxdigit(ch) != 0;
+        })) {
+        failureReason = "Release ZIP 的 SHA-256 格式无效";
+        return false;
+    }
+
+    std::vector<std::string> urls;
+    if (!feedUrl.empty()) urls.push_back(feedUrl);
+    urls.push_back(assetUrl);
+    urls.push_back("https://ghproxy.net/" + assetUrl);
+    urls.push_back("https://gh-proxy.com/" + assetUrl);
+
+    failureReason = "直链和镜像均未能下载通过 SHA-256 校验的 ZIP";
+    for (size_t index = 0; index < urls.size(); ++index) {
+        std::vector<unsigned char> candidate;
+        DWORD statusCode = 0;
+        std::string downloadFailure;
+        if (!httpGet(urls[index], 256ull * 1024 * 1024, candidate,
+                     statusCode, &downloadFailure)) {
+            failureReason = downloadFailure;
+            continue;
+        }
+        if (statusCode != HTTP_STATUS_OK) {
+            failureReason = "更新源返回 HTTP " + std::to_string(statusCode);
+            continue;
+        }
+        if (candidate.size() < 22 || candidate[0] != 'P' || candidate[1] != 'K') {
+            failureReason = "下载内容不是有效 ZIP 文件";
+            continue;
+        }
+        if (_stricmp(sha256Hex(candidate).c_str(), expectedHash.c_str()) != 0) {
+            failureReason = "更新 ZIP 的 SHA-256 校验失败";
+            continue;
+        }
+        binary = std::move(candidate);
+        return true;
+    }
+    return false;
+}
+
 static void checkForLatestUpdate() {
     bool expected = false;
     if (!g_updateCheckRunning.compare_exchange_strong(expected, true)) return;
@@ -1603,6 +1695,12 @@ static void checkForLatestUpdate() {
                 jsonEscape(latest) + "\",\"status\":\"" + jsonEscape(status) +
                 "\",\"updateAvailable\":" + (updateAvailable ? "true" : "false") +
                 ",\"downloadUrl\":\"" + jsonEscape(downloadUrl) + "\"}");
+        };
+        auto reportInstallFailure = [&](const std::string& latest,
+                                         const std::string& reason) {
+            g_bridge.sendToJs("{\"type\":\"updateInstallFailed\",\"latestVersion\":\"" +
+                jsonEscape(latest) + "\",\"message\":\"" + jsonEscape(reason) +
+                "\",\"downloadUrl\":\"https://tylanchatupdte.dpdns.org/\"}");
         };
 
         std::vector<unsigned char> response;
@@ -1694,7 +1792,49 @@ static void checkForLatestUpdate() {
         } else if (downloadUrl.empty()) {
             report(latestVersion, "发现新版本，但更新服务未返回有效下载地址");
         } else {
-            report(latestVersion, "发现新版本，请手动下载更新", true, downloadUrl);
+            report(latestVersion, "发现新版本，正在自动下载并安装", true);
+            g_bridge.sendToJs("{\"type\":\"updateDownloading\",\"latestVersion\":\"" +
+                jsonEscape(latestVersion) + "\"}");
+
+            std::vector<unsigned char> binary;
+            std::string downloadFailure;
+            if (!downloadVerifiedUpdate(latestVersion, UPDATE_FEED, redirectUrl,
+                                        binary, downloadFailure)) {
+                reportInstallFailure(latestVersion, downloadFailure);
+                finish();
+                return;
+            }
+
+            wchar_t currentPath[MAX_PATH]{};
+            const DWORD pathLength = GetModuleFileNameW(nullptr, currentPath, MAX_PATH);
+            if (!pathLength || pathLength >= MAX_PATH) {
+                reportInstallFailure(latestVersion, "无法获取主程序路径");
+                finish();
+                return;
+            }
+            const std::filesystem::path appPath(currentPath);
+            std::filesystem::path updatePath = appPath;
+            updatePath += L".update.zip";
+            {
+                std::ofstream out(updatePath, std::ios::binary | std::ios::trunc);
+                if (!out || !out.write(reinterpret_cast<const char*>(binary.data()),
+                                       static_cast<std::streamsize>(binary.size()))) {
+                    reportInstallFailure(latestVersion, "无法保存更新 ZIP 文件");
+                    finish();
+                    return;
+                }
+            }
+            if (!launchDownloadedUpdater(updatePath, appPath)) {
+                DeleteFileW(updatePath.c_str());
+                reportInstallFailure(latestVersion, "无法启动更新服务程序");
+                finish();
+                return;
+            }
+            g_bridge.sendToJs("{\"type\":\"updateRestarting\",\"latestVersion\":\"" +
+                jsonEscape(latestVersion) + "\"}");
+            finish();
+            PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+            return;
         }
         finish();
     }).detach();
