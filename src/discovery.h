@@ -80,9 +80,8 @@ static bool isValidName(const std::string& name) {
         }
 
         const bool asciiNameCharacter =
-            (codePoint >= 'A' && codePoint <= 'Z') ||
-            (codePoint >= 'a' && codePoint <= 'z') ||
-            (codePoint >= '0' && codePoint <= '9');
+            codePoint == ' ' ||
+            (codePoint >= 0x21 && codePoint <= 0x7e && codePoint != '\\');
         const bool chineseCharacter =
             codePoint == 0x3007 ||
             (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
@@ -91,8 +90,8 @@ static bool isValidName(const std::string& name) {
             (codePoint >= 0x20000 && codePoint <= 0x2fa1f) ||
             (codePoint >= 0x30000 && codePoint <= 0x323af);
         if (asciiNameCharacter || chineseCharacter) {
-            hasNameCharacter = true;
-        } else if (codePoint != ' ') {
+            if (codePoint != ' ') hasNameCharacter = true;
+        } else {
             return false;
         }
     }

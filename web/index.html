@@ -106,6 +106,10 @@
           <div class="chat-header-actions">
             <button class="tonal-mini" id="btn-peer-block" hidden>拉黑</button>
             <button class="tonal-mini" id="btn-group-manage" hidden>群管理</button>
+            <button class="tonal-mini" id="btn-delete-history" title="删除聊天记录" hidden>删除记录</button>
+            <button class="tonal-mini" id="btn-history-select-all" hidden>全选</button>
+            <button class="tonal-mini danger-btn" id="btn-history-delete-selected" hidden disabled>删除选中</button>
+            <button class="tonal-mini" id="btn-history-selection-cancel" hidden>取消</button>
           </div>
         </div>
         <div class="messages" id="messages"></div>
@@ -184,7 +188,7 @@
       <label class="settings-label" for="settings-name">显示名称</label>
       <input class="dialog-input" id="settings-name" type="text" maxlength="64" autocomplete="nickname">
       <div class="settings-row">
-        <span class="settings-hint">仅允许中文、英文字母、数字和空格；名称会广播给局域网设备</span>
+        <span class="settings-hint">仅允许中文和可见 ASCII 字符（可含空格）；不允许特殊/不可见字符、换行和反斜杠；名称会广播给局域网设备</span>
         <button class="text-btn" id="btn-reset-name">恢复默认名</button>
       </div>
       <label class="settings-label">本机 IP 地址</label>

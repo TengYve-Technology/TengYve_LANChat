@@ -379,6 +379,15 @@ html, body {
 .chat-title-wrap { display: flex; flex-direction: column; gap: 2px; }
 .chat-header-actions { display: flex; align-items: center; gap: 8px; }
 .chat-header .tonal-mini[hidden] { display: none; }
+.chat-header .danger-btn,
+.msg-history-delete {
+  color: var(--md-sys-color-on-error-container);
+  background: var(--md-sys-color-error-container);
+}
+.chat-header .danger-btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
 
 .chat-header-text {
   font-size: 16px;
@@ -427,6 +436,24 @@ html, body {
 }
 .msg-enter {
   animation: message-in var(--app-motion-message-duration, 260ms) var(--md-sys-motion-easing-emphasized) both;
+}
+.msg.history-selectable {
+  position: relative;
+  padding-left: 42px;
+  cursor: pointer;
+}
+.msg.history-selectable.history-selected {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+.msg-history-checkbox {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--md-sys-color-primary);
+  cursor: pointer;
 }
 @keyframes message-in {
   from { opacity: 0; transform: translateY(10px) scale(.97); }

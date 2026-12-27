@@ -1,3 +1,3 @@
 #pragma once
 
-#define LANCHAT_VERSION "1.1.3"
+#define LANCHAT_VERSION "1.1.4"

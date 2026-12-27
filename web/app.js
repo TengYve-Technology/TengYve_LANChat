@@ -41,6 +41,8 @@ let introAnimationTimer = null;
 let introRunToken = 0;
 let lastRenderedChatKey = null;
 let hasRenderedChat = false;
+let historySelectionMode = false;
+const historySelectedIndexes = new Set();
 let desktopNotificationsEnabled = localStorage.getItem("lanchat.desktopNotifications") !== "false";
 let notificationPosition = localStorage.getItem("lanchat.notificationPosition") || "top-right";
 if (!["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].includes(notificationPosition)) {
@@ -212,12 +214,22 @@ const markdownRenderer = new window.marked.Renderer();
 markdownRenderer.html = token => escapeHtml(token.text);
 window.marked.use(window.markedKatex({
   throwOnError: false,
-  maxSize: 20,
   maxExpand: 1000,
+  strict: false,
+  trust: false,
 }));
 
+function normalizeKatexDelimiters(value) {
+  let source = String(value || "");
+  source = source.replace(/\\\[([\s\S]*?)\\\]/g, (_, expression) =>
+    `$$${expression.trim()}$$`);
+  source = source.replace(/\\\(([\s\S]*?)\\\)/g, (_, expression) =>
+    `$${expression.trim()}$`);
+  return source;
+}
+
 function renderMarkdown(value) {
-  const html = window.marked.parse(String(value || ""), {
+  const html = window.marked.parse(normalizeKatexDelimiters(value), {
     gfm: true,
     breaks: true,
     html: true,
@@ -482,13 +494,25 @@ function isPeerBlocked(ip) {
   return state.blockedPeers.includes(ip);
 }
 function isValidDisplayName(value) {
-  const name = String(value || "").trim();
-  const allowedCharacters =
-    /^[A-Za-z0-9\u3007\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}\u{30000}-\u{323AF} ]+$/u;
-  const hasNameCharacter =
-    /[A-Za-z0-9\u3007\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}\u{30000}-\u{323AF}]/u;
-  return Array.from(name).length <= 64 &&
-    allowedCharacters.test(name) && hasNameCharacter.test(name);
+  const name = String(value || "");
+  let hasNameCharacter = false;
+  if (!name || Array.from(name).length > 64) return false;
+  for (const character of name) {
+    const codePoint = character.codePointAt(0);
+    const asciiVisible =
+      codePoint === 0x20 ||
+      (codePoint >= 0x21 && codePoint <= 0x7e && codePoint !== 0x5c);
+    const chineseCharacter =
+      codePoint === 0x3007 ||
+      (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+      (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0x20000 && codePoint <= 0x2fa1f) ||
+      (codePoint >= 0x30000 && codePoint <= 0x323af);
+    if (!asciiVisible && !chineseCharacter) return false;
+    if (codePoint !== 0x20) hasNameCharacter = true;
+  }
+  return hasNameCharacter;
 }
 function compareAppVersions(left, right) {
   const parse = value => {
@@ -672,6 +696,10 @@ function renderChat() {
   const sub = $("chat-sub");
   const msgs = $("messages");
   const nextChatKey = chatKey(state.currentChat);
+  if (lastRenderedChatKey !== null && lastRenderedChatKey !== nextChatKey) {
+    historySelectionMode = false;
+    historySelectedIndexes.clear();
+  }
   if (hasRenderedChat && nextChatKey !== lastRenderedChatKey) {
     playChatSwitchAnimation();
   }
@@ -683,6 +711,10 @@ function renderChat() {
     sub.textContent = "";
     $("btn-group-manage").hidden = true;
     $("btn-peer-block").hidden = true;
+    $("btn-delete-history").hidden = true;
+    $("btn-history-select-all").hidden = true;
+    $("btn-history-delete-selected").hidden = true;
+    $("btn-history-selection-cancel").hidden = true;
     $("btn-attach").disabled = true;
     $("input").disabled = true;
     $("send").disabled = true;
@@ -716,10 +748,26 @@ function renderChat() {
     : state.currentChat.id;
 
   msgs.innerHTML = "";
-  for (const m of currentMessages()) {
+  const renderedMessages = currentMessages();
+  syncHistorySelectionToolbar(renderedMessages.length);
+  for (let messageIndex = 0; messageIndex < renderedMessages.length; messageIndex++) {
+    const m = renderedMessages[messageIndex];
     const div = document.createElement("div");
     div.className = "msg" + (m.me ? " me" : "") +
       (state.animatedMessageIds.has(m.id) ? " msg-enter" : "");
+    if (historySelectionMode) {
+      div.classList.add("history-selectable");
+      if (historySelectedIndexes.has(messageIndex)) div.classList.add("history-selected");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "msg-history-checkbox";
+      checkbox.checked = historySelectedIndexes.has(messageIndex);
+      checkbox.setAttribute("aria-label", `选择第 ${messageIndex + 1} 条消息`);
+      checkbox.addEventListener("click", event => event.stopPropagation());
+      checkbox.addEventListener("change", () => toggleHistoryMessageSelection(messageIndex));
+      div.appendChild(checkbox);
+      div.addEventListener("click", () => toggleHistoryMessageSelection(messageIndex));
+    }
     if (m.retracted) {
       div.classList.add("msg-retracted");
       const notice = document.createElement("span");
@@ -847,6 +895,86 @@ function clearChatSwitchAnimation(event) {
 $("chat-header").closest(".chat-header").addEventListener("animationend", clearChatSwitchAnimation);
 $("messages").addEventListener("animationend", clearChatSwitchAnimation);
 
+function syncHistorySelectionToolbar(messageCount) {
+  const deleteHistory = $("btn-delete-history");
+  const selectAll = $("btn-history-select-all");
+  const deleteSelected = $("btn-history-delete-selected");
+  const cancel = $("btn-history-selection-cancel");
+  deleteHistory.hidden = historySelectionMode || !state.currentChat;
+  deleteHistory.disabled = messageCount === 0;
+  selectAll.hidden = !historySelectionMode;
+  deleteSelected.hidden = !historySelectionMode;
+  cancel.hidden = !historySelectionMode;
+  selectAll.textContent =
+    messageCount > 0 && historySelectedIndexes.size === messageCount ? "取消全选" : "全选";
+  deleteSelected.disabled = historySelectedIndexes.size === 0;
+  deleteSelected.textContent =
+    historySelectedIndexes.size ? `删除选中（${historySelectedIndexes.size}）` : "删除选中";
+  if (historySelectionMode) {
+    $("btn-peer-block").hidden = true;
+    $("btn-group-manage").hidden = true;
+  }
+}
+
+function toggleHistoryMessageSelection(index) {
+  if (historySelectedIndexes.has(index)) historySelectedIndexes.delete(index);
+  else historySelectedIndexes.add(index);
+  renderChat();
+}
+
+async function deleteSelectedHistory() {
+  if (!state.currentChat || historySelectedIndexes.size === 0) return;
+  const key = chatKey(state.currentChat);
+  const messages = state.messages[key] || [];
+  const count = historySelectedIndexes.size;
+  const accepted = await confirmAction(
+    "删除聊天记录",
+    `确定删除选中的 ${count} 条聊天记录吗？此操作不会撤回对方已收到的消息。`,
+    "删除",
+  );
+  if (!accepted) return;
+  const remaining = messages.filter((_, index) => !historySelectedIndexes.has(index));
+  const isOfflinePeer = state.currentChat.type === "peer" &&
+    !state.online.some(peer => peer.ip === state.currentChat.id);
+  if (remaining.length) {
+    state.messages[key] = remaining;
+  } else {
+    delete state.messages[key];
+    delete state.unread[key];
+  }
+
+  historySelectionMode = false;
+  historySelectedIndexes.clear();
+  if (!remaining.length && isOfflinePeer) {
+    state.currentChat = null;
+  }
+  persistChatState();
+  render();
+  toast("聊天记录已删除");
+}
+
+$("btn-delete-history").onclick = () => {
+  if (!state.currentChat || currentMessages().length === 0) return;
+  historySelectionMode = true;
+  historySelectedIndexes.clear();
+  renderChat();
+};
+$("btn-history-select-all").onclick = () => {
+  const count = currentMessages().length;
+  if (historySelectedIndexes.size === count) historySelectedIndexes.clear();
+  else {
+    historySelectedIndexes.clear();
+    for (let index = 0; index < count; index++) historySelectedIndexes.add(index);
+  }
+  renderChat();
+};
+$("btn-history-delete-selected").onclick = deleteSelectedHistory;
+$("btn-history-selection-cancel").onclick = () => {
+  historySelectionMode = false;
+  historySelectedIndexes.clear();
+  renderChat();
+};
+
 function removeUnavailableGroupChats() {
   const knownGroups = new Set(state.groups.map(group => group.groupId));
   let removed = false;
@@ -881,6 +1009,8 @@ function selectChat(c) {
   if (c.type === "peer" &&
       !state.online.some(peer => peer.ip === c.id) &&
       !(Array.isArray(state.messages[chatKey(c)]) && state.messages[chatKey(c)].length > 0)) return;
+  historySelectionMode = false;
+  historySelectedIndexes.clear();
   state.currentChat = c;
   markChatRead(c);
   persistChatState();
@@ -1347,9 +1477,9 @@ $("btn-reset-name").onclick = () => {
   $("settings-name").value = machineDefaultName();
 };
 $("btn-settings-save").onclick = () => {
-  const name = $("settings-name").value.trim();
+  const name = $("settings-name").value;
   if (!isValidDisplayName(name)) {
-    toast("显示名仅允许中文、英文字母、数字和空格");
+    toast("显示名仅允许中文和可见 ASCII 字符，不允许反斜杠、换行或不可见字符");
     return;
   }
   const targetLockEnabled = $("setting-app-lock").checked;
