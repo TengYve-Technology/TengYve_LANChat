@@ -17,6 +17,7 @@ const state = {
   animatedMessageIds: new Set(),
 };
 const MAX_IMAGE_PREVIEW_BYTES = 32 * 1024 * 1024;
+const MAX_MESSAGE_CHARACTERS = 2000;
 const previewableImageTypes = new Set([
   "image/apng", "image/avif", "image/bmp", "image/gif", "image/jpeg",
   "image/png", "image/webp",
@@ -33,8 +34,8 @@ let chatHistoryReadFailed = false;
 let legacyHistoryPending = false;
 let nativeStateLoaded = false;
 let firstRunIntroQueued = false;
-let updateCheckStarted = false;
 let updateCheckWasManual = false;
+let updateDownloadUrl = "";
 let lockScreenRequired = false;
 let introAnimationTimer = null;
 let introRunToken = 0;
@@ -244,6 +245,56 @@ function renderMarkdown(value) {
   }
   return fragment;
 }
+function renderedMessageCharacterCount(value) {
+  const fragment = renderMarkdown(value);
+  const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+  const invisibleFormat = /\p{Cf}/u;
+  let count = 0;
+  while (walker.nextNode()) {
+    const textNode = walker.currentNode;
+    const parent = textNode.parentElement;
+    if (parent?.closest(".katex-mathml")) continue;
+    const text = textNode.nodeValue || "";
+    if (!text.trim() && !parent?.closest("pre, code")) continue;
+    for (const character of text) {
+      if (!invisibleFormat.test(character)) count++;
+    }
+  }
+  count += fragment.querySelectorAll("br").length;
+  return count;
+}
+function createMessageTimeElement(message) {
+  const sentAt = Number(message.sentAt);
+  const receivedAt = Number(message.receivedAt);
+  const timestamp = Number.isFinite(sentAt) && sentAt > 0 ? sentAt : receivedAt;
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return null;
+  const time = document.createElement("time");
+  time.className = "msg-time";
+  time.dateTime = date.toISOString();
+  time.title = date.toLocaleString();
+  time.textContent = date.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  return time;
+}
+function updateMessageCounter() {
+  const input = $("input");
+  const counter = $("message-counter");
+  const send = $("send");
+  if (!input || !counter || !send) return;
+  const count = renderedMessageCharacterCount(input.value);
+  counter.textContent = `${count} / ${MAX_MESSAGE_CHARACTERS}`;
+  counter.classList.toggle("message-counter-over", count > MAX_MESSAGE_CHARACTERS);
+  const chat = state.currentChat;
+  const peerBlocked = chat?.type === "peer" && isPeerBlocked(chat.id);
+  const peerOnline = chat?.type === "group" ||
+    (chat?.type === "peer" && state.online.some(peer => peer.ip === chat.id));
+  send.disabled = !peerOnline || peerBlocked || count > MAX_MESSAGE_CHARACTERS;
+}
 function formatFileSize(bytes) {
   if (!bytes) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -430,6 +481,34 @@ function peerName(ip) {
 function isPeerBlocked(ip) {
   return state.blockedPeers.includes(ip);
 }
+function compareAppVersions(left, right) {
+  const parse = value => {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(value || "");
+    return match ? match.slice(1).map(Number) : null;
+  };
+  const leftParts = parse(left);
+  const rightParts = parse(right);
+  if (!leftParts || !rightParts) return null;
+  for (let index = 0; index < leftParts.length; index++) {
+    if (leftParts[index] !== rightParts[index])
+      return leftParts[index] < rightParts[index] ? -1 : 1;
+  }
+  return 0;
+}
+function localVersionRelationToPeer(ip) {
+  const peer = state.online.find(item => item.ip === ip);
+  if (!peer?.version) return 1;
+  return compareAppVersions(state.version, peer.version) ?? 1;
+}
+function groupHasNewerPeer(groupId) {
+  const group = state.groups.find(item => item.groupId === groupId);
+  if (!group) return false;
+  return group.members.some(ip =>
+    !state.localIps.includes(ip) &&
+    state.online.some(peer => peer.ip === ip) &&
+    localVersionRelationToPeer(ip) < 0
+  );
+}
 
 function updateSettingsIpBox() {
   const box = $("settings-device-ip");
@@ -598,6 +677,7 @@ function renderChat() {
     $("btn-attach").disabled = true;
     $("input").disabled = true;
     $("send").disabled = true;
+    updateMessageCounter();
     msgs.innerHTML = "";
     return;
   }
@@ -605,6 +685,9 @@ function renderChat() {
   const isGroup = state.currentChat.type === "group";
   const peerBlocked = !isGroup && isPeerBlocked(state.currentChat.id);
   const peerOnline = isGroup || state.online.some(peer => peer.ip === state.currentChat.id);
+  const newerPeer = isGroup
+    ? groupHasNewerPeer(state.currentChat.id)
+    : peerOnline && localVersionRelationToPeer(state.currentChat.id) < 0;
   $("btn-group-manage").hidden = !isGroup;
   $("btn-peer-block").hidden = isGroup;
   $("btn-peer-block").textContent = peerBlocked ? "取消拉黑" : "拉黑";
@@ -613,11 +696,15 @@ function renderChat() {
   $("input").disabled = !peerOnline || peerBlocked;
   $("send").disabled = !peerOnline || peerBlocked;
   $("input").placeholder = peerBlocked ? "已拉黑此设备"
+    : newerPeer ? "对方版本较新，发送后会提示手动更新"
     : peerOnline ? "输入消息...（支持 Markdown / KaTeX）" : "对方离线，暂时无法发送";
+  updateMessageCounter();
   header.textContent =
     (isGroup ? "群聊 · " : "私聊 · ") +
     (state.currentChat.name || state.currentChat.id.slice(0, 16));
-  sub.textContent = state.currentChat.id;
+  sub.textContent = newerPeer
+    ? `${state.currentChat.id} · 对方版本较新`
+    : state.currentChat.id;
 
   msgs.innerHTML = "";
   for (const m of currentMessages()) {
@@ -626,7 +713,11 @@ function renderChat() {
       (state.animatedMessageIds.has(m.id) ? " msg-enter" : "");
     if (m.retracted) {
       div.classList.add("msg-retracted");
-      div.textContent = "撤回了一条消息";
+      const notice = document.createElement("span");
+      notice.textContent = "撤回了一条消息";
+      div.appendChild(notice);
+      const time = createMessageTimeElement(m);
+      if (time) div.appendChild(time);
       msgs.appendChild(div);
       continue;
     }
@@ -646,6 +737,8 @@ function renderChat() {
         ownerBadge.textContent = "群主";
         metaElement.appendChild(ownerBadge);
       }
+      const time = createMessageTimeElement(m);
+      if (time) metaElement.appendChild(time);
       parent.appendChild(metaElement);
     };
     if (m.type === "file") {
@@ -790,8 +883,13 @@ function pushMessage(chat, msg) {
   if (!appUnlocked) return;
   if (chat.type === "group" && nativeStateLoaded &&
       !state.groups.some(group => group.groupId === chat.id)) return;
+  if (msg.type !== "file" && renderedMessageCharacterCount(msg.text) > MAX_MESSAGE_CHARACTERS) {
+    toast(msg.me ? "消息渲染后不能超过 2000 个字符" : "收到的消息超过 2000 个字符，已忽略");
+    return;
+  }
   const k = chatKey(chat);
   msg.receivedAt = Date.now();
+  msg.sentAt ||= msg.receivedAt;
   msg.id ||= (crypto.randomUUID ? crypto.randomUUID() :
     `${msg.receivedAt}-${Math.random().toString(16).slice(2)}`);
   msg.senderName ||= msg.me ? (state.displayName || "我") : peerName(msg.from);
@@ -903,8 +1001,13 @@ $("btn-intro-preview").addEventListener("click", () => {
 });
 $("btn-check-updates").addEventListener("click", () => {
   updateCheckWasManual = true;
+  updateDownloadUrl = "";
+  $("btn-open-update").hidden = true;
   $("btn-check-updates").disabled = true;
   post({ type: "checkForUpdates" });
+});
+$("btn-open-update").addEventListener("click", () => {
+  if (updateDownloadUrl) post({ type: "openUpdatePage", url: updateDownloadUrl });
 });
 $("first-run-intro").addEventListener("keydown", event => {
   if (event.key === "Tab") {
@@ -949,11 +1052,6 @@ function activateAfterHistoryLoad() {
   if (legacyHistoryPending) persistChatState();
   post({ type: "historyReady" });
   render();
-  if (!updateCheckStarted) {
-    updateCheckStarted = true;
-    updateCheckWasManual = false;
-    post({ type: "checkForUpdates" });
-  }
 }
 
 function setLockScreenVisible(visible) {
@@ -1400,6 +1498,11 @@ function queueIncomingFileOffer(offer) {
 $("send").onclick = () => {
   const text = $("input").value.trim();
   if (!text || !state.currentChat) return;
+  if (renderedMessageCharacterCount(text) > MAX_MESSAGE_CHARACTERS) {
+    toast("消息渲染后不能超过 2000 个字符");
+    updateMessageCounter();
+    return;
+  }
   if (state.currentChat.type === "peer") {
     if (isPeerBlocked(state.currentChat.id)) {
       toast("已拉黑此设备，无法发送消息");
@@ -1411,19 +1514,23 @@ $("send").onclick = () => {
     }
     const messageId = crypto.randomUUID ? crypto.randomUUID() :
       `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const sentAt = Date.now();
     pendingPrivateMessages.set(messageId, {
       to: state.currentChat.id,
       text,
+      sentAt,
     });
-    post({ type: "sendPrivate", to: state.currentChat.id, text, messageId });
+    post({ type: "sendPrivate", to: state.currentChat.id, text, messageId, sentAt: String(sentAt) });
   } else {
     const messageId = crypto.randomUUID ? crypto.randomUUID() :
       `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    post({ type: "sendGroup", groupId: state.currentChat.id, text, messageId });
+    const sentAt = Date.now();
+    post({ type: "sendGroup", groupId: state.currentChat.id, text, messageId, sentAt: String(sentAt) });
     // 群消息本地回显由 C++ 的 groupMessage(me:true) 推送，这里不重复加
   }
   $("input").value = "";
   $("input").style.height = "auto";
+  updateMessageCounter();
 };
 $("input").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) {
@@ -1435,6 +1542,7 @@ $("input").addEventListener("input", () => {
   const el = $("input");
   el.style.height = "auto";
   el.style.height = Math.min(el.scrollHeight, 140) + "px";
+  updateMessageCounter();
 });
 
 $("btn-refresh-peers").onclick = () => post({ type: "refreshPeers" });
@@ -1604,6 +1712,7 @@ function handleMessage(e) {
           from: msg.from,
           text: msg.text,
           id: msg.messageId,
+          sentAt: Number(msg.sentAt) || undefined,
           legacyMessageIdPending: !msg.messageId,
         };
         pushMessage(chat, incoming);
@@ -1616,6 +1725,8 @@ function handleMessage(e) {
         item.from === msg.from && item.legacyMessageIdPending);
       if (message) {
         message.id = msg.messageId;
+        const sentAt = Number(msg.sentAt);
+        if (Number.isFinite(sentAt) && sentAt > 0) message.sentAt = sentAt;
         delete message.legacyMessageIdPending;
         persistChatState();
         if (chatKey(state.currentChat) === `peer:${msg.from}`) renderChat();
@@ -1631,6 +1742,7 @@ function handleMessage(e) {
           text: msg.text,
           me: true,
           id: msg.messageId,
+          sentAt: Number(msg.sentAt) || undefined,
           retractUntil: msg.retractable ? Date.now() + 60_000 : 0,
         });
       }
@@ -1641,7 +1753,13 @@ function handleMessage(e) {
       const me = msg.me === true || state.localIps.includes(msg.from);
       const g = state.groups.find(x => x.groupId === msg.groupId);
       const chat = { type: "group", id: msg.groupId, name: g ? g.name : msg.groupId };
-      const incoming = { from: msg.from, text: msg.text, me, id: msg.messageId };
+      const incoming = {
+        from: msg.from,
+        text: msg.text,
+        me,
+        id: msg.messageId,
+        sentAt: Number(msg.sentAt) || undefined,
+      };
       pushMessage(chat, incoming);
       break;
     }
@@ -1755,28 +1873,47 @@ function handleMessage(e) {
     case "peerBlockedNotice":
       toast(`${msg.name || peerName(msg.ip)} 已将你拉黑，你的消息不会送达`);
       break;
-    case "updateDownloading":
-      $("app-version").textContent = `当前版本：${state.version} · 正在下载 ${msg.latestVersion}`;
-      $("btn-check-updates").disabled = true;
-      break;
-    case "updateRestarting":
-      $("app-version").textContent = `当前版本：${state.version} · 正在更新到 ${msg.latestVersion}，即将重启`;
-      $("btn-check-updates").disabled = true;
+    case "versionMismatch":
+      if (msg.messageId) {
+        const pending = pendingPrivateMessages.get(msg.messageId);
+        if (pending) {
+          pendingPrivateMessages.delete(msg.messageId);
+          if (state.currentChat?.type === "peer" &&
+              state.currentChat.id === pending.to && !$("input").value) {
+            $("input").value = pending.text;
+            $("input").dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        }
+        if (msg.chatType === "group" && state.currentChat?.type === "group" &&
+            state.currentChat.id === msg.chatId && !$("input").value) {
+          $("input").value = msg.text || "";
+          $("input").dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+      toast(msg.message || "应用版本不一致，消息未发送");
       break;
     case "updateCheckResult":
       $("btn-check-updates").disabled = false;
+      updateDownloadUrl = typeof msg.downloadUrl === "string" ? msg.downloadUrl : "";
+      $("btn-open-update").hidden = !updateDownloadUrl;
       if (msg.currentVersion) {
         state.version = msg.currentVersion;
         $("app-version").textContent = `当前版本：${msg.currentVersion}`;
       }
-      if (msg.latestVersion && msg.status !== "当前已是最新版本") {
+      if (msg.latestVersion && msg.latestVersion !== msg.currentVersion) {
         $("app-version").textContent =
-          `当前版本：${msg.currentVersion} · 最新版本：${msg.latestVersion} · ${msg.status}`;
+          `当前版本：${msg.currentVersion} · 服务版本：${msg.latestVersion} · ${msg.status}`;
+      } else if (msg.updateAvailable === true) {
+        $("app-version").textContent =
+          `当前版本：${msg.currentVersion} · ${msg.status}`;
       } else {
         $("app-version").textContent = `${msg.status || "版本检查完成"} · ${state.version}`;
       }
       if (updateCheckWasManual) toast(msg.status || "版本检查完成");
       updateCheckWasManual = false;
+      break;
+    case "updatePageOpenFailed":
+      toast("无法打开更新页面，请检查系统浏览器设置");
       break;
     case "sendFailed":
       {

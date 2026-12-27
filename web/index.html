@@ -112,6 +112,7 @@
         <div class="composer">
           <div class="composer-input">
             <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+            <div class="message-counter" id="message-counter">0 / 2000</div>
           </div>
           <input id="file-input" type="file" hidden>
           <button class="icon-plain attach-button" id="btn-attach" title="发送文件" disabled>
@@ -236,6 +237,7 @@
       <label class="settings-label">应用更新</label>
       <div class="settings-hint" id="app-version">当前版本：加载中</div>
       <button class="tonal-mini full-width" id="btn-check-updates" type="button">检查更新</button>
+      <button class="tonal-mini full-width" id="btn-open-update" type="button" hidden>打开下载直链</button>
       <label class="notification-setting">
         <input id="setting-app-lock" type="checkbox">
         <span>每次启动时要求输入密码</span>

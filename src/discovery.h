@@ -23,11 +23,18 @@ static const size_t MAX_NAME_BYTES = 256;
 static const ULONGLONG DEVICE_TIMEOUT_MS = 5000;
 
 #pragma pack(push, 1)
+struct LegacyBeaconHeader {
+    char magic[8];
+    uint16_t tcpPort;
+    uint16_t nameLen;
+    uint8_t instanceId[16];
+};
 struct BeaconHeader {
     char magic[8];
     uint16_t tcpPort;
     uint16_t nameLen;
     uint8_t instanceId[16];
+    uint16_t versionLen;
 };
 #pragma pack(pop)
 
@@ -36,11 +43,13 @@ struct Device {
     std::string ip;
     int port;
     std::string id;
+    std::string version;
     ULONGLONG lastSeen;
 };
 
 static std::mutex g_nameMutex;
 static std::string g_displayName = "Test of UDP Discovery";
+static std::string g_version;
 static std::atomic<int> g_tcpPort{9001};
 static std::atomic<bool> g_running{false};
 static std::atomic<bool> g_advertising{false};
@@ -87,6 +96,10 @@ inline std::string get_name() {
     return g_displayName;
 }
 
+inline void set_version(const std::string& version) {
+    g_version = version;
+}
+
 inline void set_tcp_port(int port) {
     if (port > 0 && port <= 65535) g_tcpPort.store(port);
 }
@@ -124,8 +137,8 @@ static bool isOwnId(const uint8_t* id) {
     return std::memcmp(id, g_instanceId, sizeof(g_instanceId)) == 0;
 }
 
-static void recordDevice(const BeaconHeader& header, const char* nameBytes,
-                         const sockaddr_in& source) {
+static void recordDevice(const LegacyBeaconHeader& header, const char* nameBytes,
+                         const std::string& version, const sockaddr_in& source) {
     const uint16_t nameLen = ntohs(header.nameLen);
     const int port = ntohs(header.tcpPort);
     if (nameLen == 0 || nameLen > MAX_NAME_BYTES || port == 0 || isOwnId(header.instanceId))
@@ -136,7 +149,8 @@ static void recordDevice(const BeaconHeader& header, const char* nameBytes,
     const char* sourceIp = inet_ntoa(source.sin_addr);
     if (!sourceIp) return;
 
-    Device device{name, sourceIp, port, idToString(header.instanceId), GetTickCount64()};
+    Device device{name, sourceIp, port, idToString(header.instanceId), version,
+                  GetTickCount64()};
     bool duplicateLocalName = false;
     {
         std::lock_guard<std::mutex> lock(g_devicesMutex);
@@ -223,19 +237,37 @@ static void run() {
     broadcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     broadcast.sin_port = htons(DISCOVERY_PORT);
     ULONGLONG nextBeacon = 0;
-    char packet[sizeof(BeaconHeader) + MAX_NAME_BYTES];
+    constexpr size_t MAX_VERSION_BYTES = 32;
+    char packet[sizeof(BeaconHeader) + MAX_NAME_BYTES + MAX_VERSION_BYTES];
 
     while (g_running.load()) {
         ULONGLONG now = GetTickCount64();
         if (g_advertising.load() && now >= nextBeacon) {
             std::string name = get_name();
+            const std::string version = g_version;
+            LegacyBeaconHeader legacy{{'L', 'A', 'N', 'D', 'I', 'S', 'C', '1'},
+                                      htons(static_cast<uint16_t>(g_tcpPort.load())),
+                                      htons(static_cast<uint16_t>(name.size())), {}};
+            std::memcpy(legacy.instanceId, g_instanceId, sizeof(g_instanceId));
+            std::memcpy(packet, &legacy, sizeof(legacy));
+            std::memcpy(packet + sizeof(legacy), name.data(), name.size());
+            if (sendto(sock, packet, static_cast<int>(sizeof(legacy) + name.size()), 0,
+                       reinterpret_cast<sockaddr*>(&broadcast), sizeof(broadcast)) ==
+                SOCKET_ERROR) {
+                printf("[discovery] Legacy UDP broadcast failed: %d\n", WSAGetLastError());
+            }
+
             BeaconHeader header{{'L', 'A', 'N', 'D', 'I', 'S', 'C', '1'},
                                 htons(static_cast<uint16_t>(g_tcpPort.load())),
-                                htons(static_cast<uint16_t>(name.size())), {}};
+                                htons(static_cast<uint16_t>(name.size())), {},
+                                htons(static_cast<uint16_t>(version.size()))};
             std::memcpy(header.instanceId, g_instanceId, sizeof(g_instanceId));
             std::memcpy(packet, &header, sizeof(header));
             std::memcpy(packet + sizeof(header), name.data(), name.size());
-            if (sendto(sock, packet, static_cast<int>(sizeof(header) + name.size()), 0,
+            std::memcpy(packet + sizeof(header) + name.size(),
+                        version.data(), version.size());
+            if (sendto(sock, packet, static_cast<int>(
+                           sizeof(header) + name.size() + version.size()), 0,
                        reinterpret_cast<sockaddr*>(&broadcast), sizeof(broadcast)) == SOCKET_ERROR) {
                 printf("[discovery] UDP broadcast failed: %d\n", WSAGetLastError());
             }
@@ -248,14 +280,28 @@ static void run() {
         int sourceLen = sizeof(source);
         int received = recvfrom(sock, packet, sizeof(packet), 0,
                                 reinterpret_cast<sockaddr*>(&source), &sourceLen);
-        if (received >= static_cast<int>(sizeof(BeaconHeader))) {
-            BeaconHeader header{};
-            std::memcpy(&header, packet, sizeof(header));
-            if (std::memcmp(header.magic, "LANDISC1", sizeof(header.magic)) == 0) {
-                uint16_t nameLen = ntohs(header.nameLen);
+        if (received >= static_cast<int>(sizeof(LegacyBeaconHeader))) {
+            LegacyBeaconHeader legacy{};
+            std::memcpy(&legacy, packet, sizeof(legacy));
+            if (std::memcmp(legacy.magic, "LANDISC1", sizeof(legacy.magic)) == 0) {
+                const uint16_t nameLen = ntohs(legacy.nameLen);
+                const size_t legacySize = sizeof(legacy) + nameLen;
                 if (nameLen > 0 && nameLen <= MAX_NAME_BYTES &&
-                    received == static_cast<int>(sizeof(header) + nameLen)) {
-                    recordDevice(header, packet + sizeof(header), source);
+                    received == static_cast<int>(legacySize)) {
+                    recordDevice(legacy, packet + sizeof(legacy), "", source);
+                } else if (received >= static_cast<int>(sizeof(BeaconHeader))) {
+                    BeaconHeader current{};
+                    std::memcpy(&current, packet, sizeof(current));
+                    const uint16_t currentNameLen = ntohs(current.nameLen);
+                    const uint16_t versionLen = ntohs(current.versionLen);
+                    if (currentNameLen > 0 && currentNameLen <= MAX_NAME_BYTES &&
+                        versionLen > 0 && versionLen <= MAX_VERSION_BYTES &&
+                        received == static_cast<int>(sizeof(current) +
+                            currentNameLen + versionLen)) {
+                        const char* nameBytes = packet + sizeof(current);
+                        const std::string version(nameBytes + currentNameLen, versionLen);
+                        recordDevice(legacy, nameBytes, version, source);
+                    }
                 }
             }
         } else if (received == SOCKET_ERROR) {

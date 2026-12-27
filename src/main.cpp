@@ -1147,31 +1147,79 @@ static int compareVersions(const std::array<uint64_t, 3>& left,
     return 0;
 }
 
+static std::string wideToUtf8(const std::wstring& value);
+
+static bool isAllowedReleaseUrl(const std::string& url) {
+    return url.rfind(
+               "https://github.com/TengYve-Technology/TengYve_LANChat/releases/",
+               0) == 0 ||
+        url.rfind("https://tylanchatupdte.dpdns.org/", 0) == 0;
+}
+
+static std::string versionFromReleaseUrl(const std::string& url) {
+    for (const char* marker : {"/releases/download/", "/releases/tag/"}) {
+        const size_t markerPos = url.find(marker);
+        if (markerPos == std::string::npos) continue;
+        const size_t start = markerPos + std::strlen(marker);
+        const size_t end = url.find_first_of("/?#", start);
+        const std::string candidate = url.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        std::array<uint64_t, 3> parts{};
+        if (parseVersion(candidate, parts)) return candidate;
+    }
+    return {};
+}
+
 static bool httpGet(const std::string& url, size_t maxBytes,
-                    std::vector<unsigned char>& output, DWORD& statusCode) {
+                    std::vector<unsigned char>& output, DWORD& statusCode,
+                    std::string* failureReason = nullptr,
+                    std::string* redirectUrl = nullptr) {
     statusCode = 0;
     output.clear();
+    if (failureReason) failureReason->clear();
+    if (redirectUrl) redirectUrl->clear();
+    auto fail = [&](const char* stage, DWORD error) {
+        if (failureReason) {
+            *failureReason = std::string(stage) + " (WinHTTP " +
+                std::to_string(error) + ")";
+        }
+        return false;
+    };
     const std::wstring wideUrl = utf8ToWide(url);
-    if (wideUrl.empty()) return false;
+    if (wideUrl.empty()) return fail("URL 转换", ERROR_NO_UNICODE_TRANSLATION);
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
     parts.dwSchemeLength = static_cast<DWORD>(-1);
     parts.dwHostNameLength = static_cast<DWORD>(-1);
     parts.dwUrlPathLength = static_cast<DWORD>(-1);
     parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!WinHttpCrackUrl(wideUrl.c_str(), static_cast<DWORD>(wideUrl.size()), 0, &parts) ||
-        parts.nScheme != INTERNET_SCHEME_HTTPS) return false;
+    if (!WinHttpCrackUrl(wideUrl.c_str(), static_cast<DWORD>(wideUrl.size()), 0, &parts)) {
+        const DWORD error = GetLastError();
+        return fail("WinHttpCrackUrl", error);
+    }
+    if (parts.nScheme != INTERNET_SCHEME_HTTPS ||
+        !parts.lpszHostName || parts.dwHostNameLength == 0) {
+        return fail("URL 协议或主机无效", ERROR_INVALID_PARAMETER);
+    }
 
     const std::wstring agent = std::wstring(L"LANChat/") + utf8ToWide(LANCHAT_VERSION);
     HINTERNET session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return false;
-    WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
-    HINTERNET connection = WinHttpConnect(session, parts.lpszHostName,
-                                          parts.nPort, 0);
-    if (!connection) {
+    if (!session) {
+        const DWORD error = GetLastError();
+        return fail("WinHttpOpen", error);
+    }
+    if (!WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000)) {
+        const DWORD error = GetLastError();
         WinHttpCloseHandle(session);
-        return false;
+        return fail("WinHttpSetTimeouts", error);
+    }
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    HINTERNET connection = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
+    if (!connection) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(session);
+        return fail("WinHttpConnect", error);
     }
     std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
@@ -1179,36 +1227,90 @@ static bool httpGet(const std::string& url, size_t maxBytes,
     HINTERNET request = WinHttpOpenRequest(connection, L"GET", path.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!request) {
+        const DWORD error = GetLastError();
         WinHttpCloseHandle(connection);
         WinHttpCloseHandle(session);
-        return false;
+        return fail("WinHttpOpenRequest", error);
     }
-    const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
-    bool ok = WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
-        WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(request, nullptr);
-    if (ok) {
-        DWORD statusSize = sizeof(statusCode);
-        ok = WinHttpQueryHeaders(request,
+    if (redirectUrl) {
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY,
+                &redirectPolicy, sizeof(redirectPolicy))) {
+            const DWORD error = GetLastError();
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connection);
+            WinHttpCloseHandle(session);
+            return fail("WinHttpSetOption redirect policy", error);
+        }
+    }
+    const wchar_t* headers = L"Accept: application/json, text/plain, */*\r\n";
+    if (!WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return fail("WinHttpSendRequest", error);
+    }
+    if (!WinHttpReceiveResponse(request, nullptr)) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return fail("WinHttpReceiveResponse", error);
+    }
+    DWORD statusSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(request,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
-            WINHTTP_NO_HEADER_INDEX) != FALSE;
+            WINHTTP_NO_HEADER_INDEX)) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return fail("WinHttpQueryHeaders", error);
     }
+    if (redirectUrl && statusCode >= 300 && statusCode < 400) {
+        DWORD locationSize = 0;
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION,
+            WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &locationSize,
+            WINHTTP_NO_HEADER_INDEX);
+        const DWORD locationError = GetLastError();
+        if (locationError == ERROR_INSUFFICIENT_BUFFER && locationSize >= sizeof(wchar_t)) {
+            std::vector<wchar_t> location(locationSize / sizeof(wchar_t));
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION,
+                    WINHTTP_HEADER_NAME_BY_INDEX, location.data(), &locationSize,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                *redirectUrl = wideToUtf8(std::wstring(location.data()));
+            }
+        }
+    }
+    bool ok = true;
     while (ok && statusCode == HTTP_STATUS_OK) {
         DWORD available = 0;
         if (!WinHttpQueryDataAvailable(request, &available)) {
+            const DWORD error = GetLastError();
+            fail("WinHttpQueryDataAvailable", error);
             ok = false;
             break;
         }
         if (!available) break;
         if (available > maxBytes - output.size()) {
+            fail("响应超过大小限制", ERROR_FILE_TOO_LARGE);
             ok = false;
             break;
         }
         const size_t offset = output.size();
         output.resize(offset + available);
         DWORD read = 0;
-        if (!WinHttpReadData(request, output.data() + offset, available, &read) ||
-            read == 0) {
+        if (!WinHttpReadData(request, output.data() + offset, available, &read)) {
+            const DWORD error = GetLastError();
+            fail("WinHttpReadData", error);
+            ok = false;
+            break;
+        }
+        if (read == 0) {
+            fail("WinHttpReadData", ERROR_WINHTTP_CONNECTION_ERROR);
             ok = false;
             break;
         }
@@ -1220,6 +1322,7 @@ static bool httpGet(const std::string& url, size_t maxBytes,
     return ok;
 }
 
+#if 0
 static std::string sha256Hex(const std::vector<unsigned char>& data) {
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -1359,7 +1462,7 @@ static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
     return true;
 }
 
-static void checkForLatestUpdate() {
+[[maybe_unused]] static void legacyAutomaticUpdateDisabled() {
     bool expected = false;
     if (!g_updateCheckRunning.compare_exchange_strong(expected, true)) return;
     std::thread([] {
@@ -1372,10 +1475,11 @@ static void checkForLatestUpdate() {
         };
         std::vector<unsigned char> response;
         DWORD statusCode = 0;
+        std::string requestFailure;
         if (!httpGet("https://api.github.com/repos/TengYve-Technology/"
                      "TengYve_LANChat/releases/latest", 4 * 1024 * 1024,
-                     response, statusCode)) {
-            report("", "无法连接 GitHub，请稍后重试");
+                     response, statusCode, &requestFailure)) {
+            report("", "GitHub Release 请求失败：" + requestFailure);
             finish();
             return;
         }
@@ -1385,7 +1489,7 @@ static void checkForLatestUpdate() {
             return;
         }
         if (statusCode != HTTP_STATUS_OK) {
-            report("", "GitHub Release 检查失败");
+            report("", "GitHub API 返回 HTTP " + std::to_string(statusCode));
             finish();
             return;
         }
@@ -1434,8 +1538,19 @@ static void checkForLatestUpdate() {
             jsonEscape(latestVersion) + "\"}");
         std::vector<unsigned char> binary;
         DWORD assetStatus = 0;
-        if (!httpGet(assetUrl, 256ull * 1024 * 1024, binary, assetStatus) ||
-            assetStatus != HTTP_STATUS_OK || binary.empty() ||
+        std::string downloadFailure;
+        if (!httpGet(assetUrl, 256ull * 1024 * 1024, binary, assetStatus,
+                     &downloadFailure)) {
+            report(latestVersion, "更新下载请求失败：" + downloadFailure);
+            finish();
+            return;
+        }
+        if (assetStatus != HTTP_STATUS_OK) {
+            report(latestVersion, "更新下载返回 HTTP " + std::to_string(assetStatus));
+            finish();
+            return;
+        }
+        if (binary.empty() ||
             _stricmp(sha256Hex(binary).c_str(), expectedHash.c_str()) != 0) {
             report(latestVersion, "更新下载或 SHA-256 校验失败");
             finish();
@@ -1470,6 +1585,118 @@ static void checkForLatestUpdate() {
             jsonEscape(latestVersion) + "\"}");
         finish();
         PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+    }).detach();
+}
+#endif
+
+static void checkForLatestUpdate() {
+    bool expected = false;
+    if (!g_updateCheckRunning.compare_exchange_strong(expected, true)) return;
+    std::thread([] {
+        const std::string currentVersion = LANCHAT_VERSION;
+        auto finish = [&] { g_updateCheckRunning.store(false); };
+        auto report = [&](const std::string& latest, const std::string& status,
+                          bool updateAvailable = false,
+                          const std::string& downloadUrl = "") {
+            g_bridge.sendToJs("{\"type\":\"updateCheckResult\",\"currentVersion\":\"" +
+                jsonEscape(currentVersion) + "\",\"latestVersion\":\"" +
+                jsonEscape(latest) + "\",\"status\":\"" + jsonEscape(status) +
+                "\",\"updateAvailable\":" + (updateAvailable ? "true" : "false") +
+                ",\"downloadUrl\":\"" + jsonEscape(downloadUrl) + "\"}");
+        };
+
+        std::vector<unsigned char> response;
+        DWORD statusCode = 0;
+        std::string requestFailure;
+        std::string redirectUrl;
+        constexpr char UPDATE_FEED[] =
+            "https://tylanchatupdte.dpdns.org/";
+        if (!httpGet(UPDATE_FEED, 1024 * 1024, response, statusCode,
+                     &requestFailure, &redirectUrl)) {
+            report("", "更新服务请求失败：" + requestFailure);
+            finish();
+            return;
+        }
+        const bool isReleaseRedirect = statusCode >= 300 && statusCode < 400;
+        if (statusCode != HTTP_STATUS_OK && !isReleaseRedirect) {
+            report("", "更新服务返回 HTTP " + std::to_string(statusCode));
+            finish();
+            return;
+        }
+
+        std::string release(response.begin(), response.end());
+        std::string latestVersion;
+        std::string downloadUrl;
+        if (isReleaseRedirect && isAllowedReleaseUrl(redirectUrl)) {
+            downloadUrl = UPDATE_FEED;
+            latestVersion = versionFromReleaseUrl(redirectUrl);
+        }
+        if (latestVersion.empty()) {
+            for (const char* key : {"tag_name", "latestVersion", "latest_version",
+                                    "version", "tag"}) {
+                latestVersion = getStr(release, key);
+                if (!latestVersion.empty()) break;
+            }
+        }
+        if (downloadUrl.empty()) {
+            for (const char* key : {"download_url", "downloadUrl",
+                                    "browser_download_url", "release_url",
+                                    "releaseUrl", "url"}) {
+                const std::string candidate = getStr(release, key);
+                if (isAllowedReleaseUrl(candidate)) {
+                    downloadUrl = candidate;
+                    break;
+                }
+            }
+        }
+        if (downloadUrl.empty()) {
+            const size_t urlStart = release.find("https://");
+            if (urlStart != std::string::npos) {
+                const size_t urlEnd = release.find_first_of(" \t\r\n\"'<>", urlStart);
+                const std::string candidate = release.substr(
+                    urlStart, urlEnd == std::string::npos
+                        ? std::string::npos : urlEnd - urlStart);
+                if (isAllowedReleaseUrl(candidate)) downloadUrl = candidate;
+            }
+        }
+        if (latestVersion.empty() && !downloadUrl.empty())
+            latestVersion = versionFromReleaseUrl(downloadUrl);
+        if (latestVersion.empty() && downloadUrl.empty()) {
+            const size_t start = release.find_first_not_of(" \t\r\n\"");
+            if (start != std::string::npos) {
+                const size_t end = release.find_last_not_of(" \t\r\n\"");
+                latestVersion = release.substr(start, end - start + 1);
+            }
+        }
+
+        std::array<uint64_t, 3> currentParts{}, latestParts{};
+        if (!parseVersion(currentVersion, currentParts)) {
+            report(latestVersion, "本地版本号格式无效");
+            finish();
+            return;
+        }
+        if (latestVersion.empty() || !parseVersion(latestVersion, latestParts)) {
+            if (downloadUrl.empty()) {
+                report(latestVersion, "更新服务未返回有效的版本号或下载地址");
+            } else {
+                report("", "服务已返回下载地址，但无法从地址解析版本号", true,
+                       downloadUrl);
+            }
+            finish();
+            return;
+        }
+
+        const int versionOrder = compareVersions(latestParts, currentParts);
+        if (versionOrder == 0) {
+            report(latestVersion, "当前已是最新版本", false, downloadUrl);
+        } else if (versionOrder < 0) {
+            report(latestVersion, "当前版本高于更新服务中的版本", false, downloadUrl);
+        } else if (downloadUrl.empty()) {
+            report(latestVersion, "发现新版本，但更新服务未返回有效下载地址");
+        } else {
+            report(latestVersion, "发现新版本，请手动下载更新", true, downloadUrl);
+        }
+        finish();
     }).detach();
 }
 
@@ -1585,7 +1812,8 @@ static std::string buildStateJson() {
         onlineJson += "{\"ip\":\"" + jsonEscape(d.ip) +
                       "\",\"name\":\"" + jsonEscape(d.name) +
                       "\",\"port\":" + std::to_string(d.port) +
-                      ",\"id\":\"" + jsonEscape(d.id) + "\"}";
+                      ",\"id\":\"" + jsonEscape(d.id) +
+                      "\",\"version\":\"" + jsonEscape(d.version) + "\"}";
     }
     std::string groupsJson;
     {
@@ -1656,17 +1884,20 @@ static void pushStateToJs(bool force = false) {
 }
 
 static void pushPrivateMessage(const std::string& from, const std::string& text,
-                               const std::string& messageId) {
+                               const std::string& messageId, uint64_t sentAt) {
     g_bridge.sendToJs("{\"type\":\"privateMessage\",\"from\":\"" + jsonEscape(from) +
                       "\",\"text\":\"" + jsonEscape(text) +
-                      "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}");
+                      "\",\"messageId\":\"" + jsonEscape(messageId) +
+                      "\",\"sentAt\":\"" + std::to_string(sentAt) + "\"}");
 }
 static void pushGroupMessage(const std::string& groupId, const std::string& from,
-                             const std::string& text, const std::string& messageId, bool me) {
+                             const std::string& text, const std::string& messageId,
+                             uint64_t sentAt, bool me) {
     g_bridge.sendToJs("{\"type\":\"groupMessage\",\"groupId\":\"" + jsonEscape(groupId) +
                       "\",\"from\":\"" + jsonEscape(from) +
                       "\",\"text\":\"" + jsonEscape(text) +
                       "\",\"messageId\":\"" + jsonEscape(messageId) +
+                      "\",\"sentAt\":\"" + std::to_string(sentAt) +
                       "\",\"me\":" + (me ? "true" : "false") + "}");
 }
 
@@ -1699,6 +1930,51 @@ static bool sendEncryptedToIp(const std::string& ip, uint8_t type,
     return sendFrame(target->sock, type, cipher.data(), cipher.size());
 }
 
+static int compareVersionStrings(const std::string& left, const std::string& right) {
+    std::array<uint64_t, 3> leftParts{}, rightParts{};
+    if (!parseVersion(left, leftParts)) return -1;
+    if (!parseVersion(right, rightParts)) return 1;
+    return compareVersions(leftParts, rightParts);
+}
+
+static int nativePeerVersionRelation(const std::string& ip) {
+    for (const auto& device : discovery_ns::get_devices()) {
+        if (device.ip == ip)
+            return compareVersionStrings(LANCHAT_VERSION, device.version);
+    }
+    return 1;
+}
+
+static bool incomingPeerVersionAllowed(const std::string& ip,
+                                       const std::string& senderVersion) {
+    if (!senderVersion.empty())
+        return compareVersionStrings(senderVersion, LANCHAT_VERSION) >= 0;
+    return nativePeerVersionRelation(ip) <= 0;
+}
+
+static bool hasConnectedPeer(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(g_peersMutex);
+    return std::any_of(g_sessions.begin(), g_sessions.end(),
+        [&ip](const auto& entry) {
+            return entry.second && entry.second->ip == ip;
+        });
+}
+
+static void notifyVersionMismatch(const std::shared_ptr<PeerSession>& session,
+                                  const std::string& remoteVersion,
+                                  bool legacyPrivateMessage = false) {
+    printf("[version] rejected message from %s (version %s; local %s)\n",
+           session->ip.c_str(), remoteVersion.empty() ? "unknown" : remoteVersion.c_str(),
+           LANCHAT_VERSION);
+    fflush(stdout);
+    sendEncryptedToIp(session->ip, 0x14,
+        "{\"version\":\"" + std::string(LANCHAT_VERSION) + "\"}");
+    if (legacyPrivateMessage && remoteVersion.empty()) {
+        sendEncryptedToIp(session->ip, 0x10,
+            "此设备版本较新，消息未发送。请到“设置 → 应用更新”手动检查并下载。");
+    }
+}
+
 static bool sendPeerBlockedNotice(const std::string& ip) {
     static constexpr ULONGLONG NOTICE_COOLDOWN_MS = 30 * 1000;
     static std::mutex noticeMutex;
@@ -1722,17 +1998,21 @@ static bool sendPeerBlockedNotice(const std::string& ip) {
 
 // ---------- 广播群消息给所有成员（除自己） ----------
 static void broadcastGroupMessage(const Group& g, const std::string& text,
-                                  const std::string& fromIp, const std::string& messageId) {
+                                  const std::string& fromIp, const std::string& messageId,
+                                  uint64_t sentAt) {
     std::string payload = "{\"groupId\":\"" + jsonEscape(g.groupId) +
                           "\",\"name\":\"" + jsonEscape(g.name) +
+                          "\",\"version\":\"" + std::string(LANCHAT_VERSION) +
                           "\",\"from\":\"" + jsonEscape(fromIp) +
                           "\",\"messageId\":\"" + jsonEscape(messageId) +
+                          "\",\"sentAt\":\"" + std::to_string(sentAt) +
                           "\",\"text\":\"" + jsonEscape(text) + "\"}";
     auto localIps = getLocalIps();
     for (const auto& ip : g.members) {
         bool isSelf = false;
         for (auto& lip : localIps) if (lip == ip) { isSelf = true; break; }
-        if (isSelf || isPeerBlocked(ip)) continue;
+        if (isSelf || isPeerBlocked(ip) ||
+            (hasConnectedPeer(ip) && nativePeerVersionRelation(ip) < 0)) continue;
         sendEncryptedToIp(ip, 0x22, payload);
     }
 }
@@ -1817,6 +2097,22 @@ static bool parseUnsigned(const std::string& text, uint64_t& value) {
     if (!end || *end != '\0') return false;
     value = static_cast<uint64_t>(parsed);
     return true;
+}
+
+static uint64_t currentTimestampMillis() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+static uint64_t parseMessageTimestamp(const std::string& text) {
+    uint64_t timestamp = 0;
+    if (text.size() != 13 || !parseUnsigned(text, timestamp)) return 0;
+    constexpr uint64_t EARLIEST_TIMESTAMP = 946684800000ull;
+    constexpr uint64_t MAX_CLOCK_SKEW_MS = 24ull * 60 * 60 * 1000;
+    const uint64_t now = currentTimestampMillis();
+    if (timestamp < EARLIEST_TIMESTAMP || timestamp > now + MAX_CLOCK_SKEW_MS) return 0;
+    return timestamp;
 }
 
 static int decodeBase64Char(char ch) {
@@ -2520,16 +2816,43 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
             g_bridge.sendToJs("{\"type\":\"peerBlockedNotice\",\"ip\":\"" +
                 jsonEscape(session->ip) + "\",\"name\":\"" +
                 jsonEscape(name.empty() ? session->ip : name) + "\"}");
+        } else if (type == 0x14) {
+            const std::string remoteVersion = getStr(plain, "version");
+            const bool remoteIsNewer =
+                compareVersionStrings(remoteVersion, LANCHAT_VERSION) > 0;
+            g_bridge.sendToJs("{\"type\":\"versionMismatch\",\"ip\":\"" +
+                jsonEscape(session->ip) + "\",\"remoteVersion\":\"" +
+                jsonEscape(remoteVersion) + "\",\"message\":\"" +
+                (remoteIsNewer
+                    ? "对方版本较新，消息未发送。请到“设置 → 应用更新”手动检查并下载"
+                    : "应用版本不兼容，消息未发送") + "\"}");
         } else if (type == 0x10) {
-            pushPrivateMessage(session->ip, plain, "");
-            queueDesktopNotification(peerNotificationName(session->ip), plain);
+            const std::string senderVersion = getStr(plain, "version");
+            if (!incomingPeerVersionAllowed(session->ip, senderVersion)) {
+                notifyVersionMismatch(session, senderVersion, true);
+                continue;
+            }
+            const std::string text = senderVersion.empty()
+                ? plain : getStr(plain, "text");
+            if (text.empty()) continue;
+            const std::string messageId = getStr(plain, "messageId");
+            const uint64_t sentAt = parseMessageTimestamp(getStr(plain, "sentAt"));
+            pushPrivateMessage(session->ip, text, messageId, sentAt);
+            queueDesktopNotification(peerNotificationName(session->ip), text);
         } else if (type == 0x12) {
+            const std::string senderVersion = getStr(plain, "version");
+            if (!incomingPeerVersionAllowed(session->ip, senderVersion)) {
+                notifyVersionMismatch(session, senderVersion);
+                continue;
+            }
             const std::string messageId = getStr(plain, "messageId");
             if (!messageId.empty()) {
+                const uint64_t sentAt = parseMessageTimestamp(getStr(plain, "sentAt"));
                 rememberRetractableMessage(peerMessageKey(session->ip, messageId));
                 g_bridge.sendToJs("{\"type\":\"privateMessageId\",\"from\":\"" +
                     jsonEscape(session->ip) + "\",\"messageId\":\"" +
-                    jsonEscape(messageId) + "\"}");
+                    jsonEscape(messageId) + "\",\"sentAt\":\"" +
+                    std::to_string(sentAt) + "\"}");
             }
         } else if (type == 0x11) {
             const std::string messageId = getStr(plain, "messageId");
@@ -2586,11 +2909,17 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
             }
             pushStateToJs();
         } else if (type == 0x22) {
+            const std::string senderVersion = getStr(plain, "version");
+            if (!incomingPeerVersionAllowed(session->ip, senderVersion)) {
+                notifyVersionMismatch(session, senderVersion, true);
+                continue;
+            }
             // 群消息
             std::string groupId = getStr(plain, "groupId");
             std::string from    = getStr(plain, "from");
             std::string text    = getStr(plain, "text");
             const std::string messageId = getStr(plain, "messageId");
+            const uint64_t sentAt = parseMessageTimestamp(getStr(plain, "sentAt"));
             if (from.empty()) from = session->ip;
             if (!messageId.empty() && from != session->ip) continue;
             if (!messageId.empty()) {
@@ -2605,7 +2934,7 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
                 if (!isMember) continue;
                 rememberRetractableMessage(groupMessageKey(groupId, from, messageId));
             }
-            pushGroupMessage(groupId, from, text, messageId, false);
+            pushGroupMessage(groupId, from, text, messageId, sentAt, false);
             std::string groupName = groupId;
             {
                 std::lock_guard<std::mutex> lk(g_groupMutex);
@@ -3091,6 +3420,20 @@ static void handleJsMessage(const std::string& json) {
         checkForLatestUpdate();
         return;
     }
+    if (type == "openUpdatePage") {
+        const std::string url = getStr(json, "url");
+        if (!isAllowedReleaseUrl(url)) {
+            g_bridge.sendToJs("{\"type\":\"updatePageOpenFailed\"}");
+            return;
+        }
+        const std::wstring updateUrl = utf8ToWide(url);
+        const HINSTANCE result = ShellExecuteW(
+            nullptr, L"open", updateUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            g_bridge.sendToJs("{\"type\":\"updatePageOpenFailed\"}");
+        }
+        return;
+    }
     if (type == "setProfile") {
         std::string name = getStr(json, "name");
         if (!name.empty()) {
@@ -3255,18 +3598,36 @@ static void handleJsMessage(const std::string& json) {
         std::string to = getStr(json, "to");
         std::string text = getStr(json, "text");
         const std::string messageId = getStr(json, "messageId");
+        uint64_t sentAt = parseMessageTimestamp(getStr(json, "sentAt"));
+        if (!sentAt) sentAt = currentTimestampMillis();
+        const int versionRelation = nativePeerVersionRelation(to);
+        if (versionRelation < 0) {
+            g_bridge.sendToJs("{\"type\":\"versionMismatch\",\"ip\":\"" +
+                jsonEscape(to) + "\",\"chatType\":\"peer\",\"chatId\":\"" +
+                jsonEscape(to) + "\",\"messageId\":\"" +
+                jsonEscape(messageId) + "\",\"text\":\"" + jsonEscape(text) +
+                "\",\"message\":\"对方版本较新，消息未发送。请到设置中的应用更新手动检查并下载\"}");
+            return;
+        }
         const std::string key = peerMessageKey(to, messageId);
+        const std::string payload = versionRelation > 0 ? text :
+            "{\"version\":\"" + std::string(LANCHAT_VERSION) + "\",\"text\":\"" +
+            jsonEscape(text) + "\",\"messageId\":\"" + jsonEscape(messageId) +
+            "\",\"sentAt\":\"" + std::to_string(sentAt) + "\"}";
         const bool messageSent = !to.empty() && !isPeerBlocked(to) && !text.empty() &&
-            sendEncryptedToIp(to, 0x10, text);
-        const bool retractable = messageSent && !messageId.empty() &&
+            sendEncryptedToIp(to, 0x10, payload);
+        const bool retractable = messageSent && versionRelation == 0 && !messageId.empty() &&
             sendEncryptedToIp(to, 0x12,
-                "{\"messageId\":\"" + jsonEscape(messageId) + "\"}");
+                "{\"version\":\"" + std::string(LANCHAT_VERSION) +
+                "\",\"messageId\":\"" + jsonEscape(messageId) +
+                "\",\"sentAt\":\"" + std::to_string(sentAt) + "\"}");
         if (retractable) rememberRetractableMessage(key);
         const bool ok = messageSent;
         if (ok) {
             g_bridge.sendToJs("{\"type\":\"privateMessageSent\",\"to\":\"" +
                               jsonEscape(to) + "\",\"text\":\"" + jsonEscape(text) +
                               "\",\"messageId\":\"" + jsonEscape(messageId) +
+                              "\",\"sentAt\":\"" + std::to_string(sentAt) +
                               "\",\"retractable\":" + (retractable ? "true}" : "false}"));
         } else {
             g_bridge.sendToJs("{\"type\":\"sendFailed\",\"messageId\":\"" +
@@ -3280,6 +3641,8 @@ static void handleJsMessage(const std::string& json) {
         std::string groupId = getStr(json, "groupId");
         std::string text = getStr(json, "text");
         const std::string messageId = getStr(json, "messageId");
+        uint64_t sentAt = parseMessageTimestamp(getStr(json, "sentAt"));
+        if (!sentAt) sentAt = currentTimestampMillis();
         Group g;
         bool found = false;
         {
@@ -3300,9 +3663,19 @@ static void handleJsMessage(const std::string& json) {
                 jsonEscape(messageId) + "\"}");
             return;
         }
+        for (const auto& member : g.members) {
+            if (isLocalIp(member) || isPeerBlocked(member) ||
+                !hasConnectedPeer(member) || nativePeerVersionRelation(member) >= 0) continue;
+            g_bridge.sendToJs("{\"type\":\"versionMismatch\",\"ip\":\"" +
+                jsonEscape(member) + "\",\"chatType\":\"group\",\"chatId\":\"" +
+                jsonEscape(groupId) + "\",\"messageId\":\"" +
+                jsonEscape(messageId) + "\",\"text\":\"" + jsonEscape(text) +
+                "\",\"message\":\"群聊中存在更高版本设备，消息未发送。请到设置中的应用更新手动检查并下载\"}");
+            return;
+        }
         rememberRetractableMessage(groupMessageKey(groupId, myIp, messageId));
-        broadcastGroupMessage(g, text, myIp, messageId);
-        pushGroupMessage(groupId, myIp, text, messageId, true);
+        broadcastGroupMessage(g, text, myIp, messageId, sentAt);
+        pushGroupMessage(groupId, myIp, text, messageId, sentAt, true);
         g_bridge.sendToJs("{\"type\":\"groupMessageSent\",\"groupId\":\"" +
             jsonEscape(groupId) + "\",\"messageId\":\"" + jsonEscape(messageId) + "\"}");
         printf("[group] broadcast to %zu members\n", g.members.size());
@@ -3775,6 +4148,7 @@ static bool startNetworking() {
         return false;
     }
     discovery_ns::set_name(g_displayName);
+    discovery_ns::set_version(LANCHAT_VERSION);
     discovery_ns::start(tcpPort);
     discovery_ns::set_listening(true);
     g_acceptThread = std::thread([] {
