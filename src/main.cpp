@@ -290,6 +290,7 @@ int main() {
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -338,6 +339,8 @@ static SOCKET g_listenSock = INVALID_SOCKET;
 static std::thread g_acceptThread;
 
 static std::atomic<bool> g_desktopNotificationsEnabled{true};
+static std::mutex g_chatNotificationMutex;
+static std::unordered_set<std::string> g_mutedChatNotifications;
 static constexpr UINT WM_APP_NATIVE_NOTIFICATION = WM_APP + 2;
 static constexpr UINT_PTR DESKTOP_NOTIFICATION_TIMER = 20;
 static constexpr UINT_PTR TOAST_ANIMATION_TIMER = 1;
@@ -372,6 +375,7 @@ static std::string g_toastBody;
 static int g_pendingNotificationCount = 0;
 static std::string g_pendingNotificationTitle;
 static std::string g_pendingNotificationBody;
+static bool g_pendingNotificationForce = false;
 static ULONGLONG g_lastNotificationTick = 0;
 static int g_toastX = 0;
 static int g_toastTargetY = 0;
@@ -391,6 +395,8 @@ static void sendChatHistory();
 struct NativeNotification {
     std::string title;
     std::string body;
+    std::string chatKey;
+    bool force = false;
 };
 
 static std::string jsonEscape(const std::string& s);
@@ -777,8 +783,10 @@ static LRESULT CALLBACK toastWndProc(HWND window, UINT message, WPARAM wParam, L
 }
 
 static void showNextDesktopNotification(HWND window) {
-    if (!g_desktopNotificationsEnabled.load() || g_appLocked.load()) {
+    if ((!g_desktopNotificationsEnabled.load() && !g_pendingNotificationForce) ||
+        g_appLocked.load()) {
         g_pendingNotificationCount = 0;
+        g_pendingNotificationForce = false;
         KillTimer(window, DESKTOP_NOTIFICATION_TIMER);
         return;
     }
@@ -798,11 +806,21 @@ static void showNextDesktopNotification(HWND window) {
     showDesktopToast(g_pendingNotificationTitle, body);
     g_lastNotificationTick = now;
     g_pendingNotificationCount = 0;
+    g_pendingNotificationForce = false;
 }
 
-static void queueDesktopNotification(const std::string& title, const std::string& body) {
-    if (!g_desktopNotificationsEnabled.load() || g_appLocked.load() || !g_hwnd) return;
-    auto* notice = new NativeNotification{title, body};
+static bool isChatNotificationMuted(const std::string& chatKey) {
+    if (chatKey.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_chatNotificationMutex);
+    return g_mutedChatNotifications.find(chatKey) != g_mutedChatNotifications.end();
+}
+
+static void queueDesktopNotification(const std::string& title, const std::string& body,
+                                     const std::string& chatKey, bool force = false) {
+    if ((!g_desktopNotificationsEnabled.load() && !force) ||
+        g_appLocked.load() || !g_hwnd) return;
+    if (isChatNotificationMuted(chatKey)) return;
+    auto* notice = new NativeNotification{title, body, chatKey, force};
     if (!PostMessageW(g_hwnd, WM_APP_NATIVE_NOTIFICATION, 0,
                       reinterpret_cast<LPARAM>(notice))) {
         delete notice;
@@ -2762,7 +2780,8 @@ static void handleIncomingFileChunk(const std::shared_ptr<PeerSession>& session,
             "\",\"name\":\"" + jsonEscape(fileName) +
             "\",\"size\":\"" + std::to_string(fileSize) +
             "\",\"path\":\"" + jsonEscape(path) + "\"}");
-        queueDesktopNotification("收到文件", fileName);
+        queueDesktopNotification("收到文件", fileName,
+            (groupId.empty() ? "peer:" + session->ip : "group:" + groupId));
     }
 }
 
@@ -2978,7 +2997,8 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
             const std::string messageId = getStr(plain, "messageId");
             const uint64_t sentAt = parseMessageTimestamp(getStr(plain, "sentAt"));
             pushPrivateMessage(session->ip, text, messageId, sentAt);
-            queueDesktopNotification(peerNotificationName(session->ip), text);
+            queueDesktopNotification(peerNotificationName(session->ip), text,
+                                     "peer:" + session->ip);
         } else if (type == 0x12) {
             const std::string senderVersion = getStr(plain, "version");
             if (!incomingPeerVersionAllowed(session->ip, senderVersion)) {
@@ -3081,7 +3101,7 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
                 auto it = g_groups.find(groupId);
                 if (it != g_groups.end()) groupName = it->second.name;
             }
-            queueDesktopNotification("群聊 · " + groupName, text);
+            queueDesktopNotification("群聊 · " + groupName, text, "group:" + groupId);
         } else if (type == 0x24) {
             const std::string groupId = getStr(plain, "groupId");
             const std::string from = getStr(plain, "from");
@@ -3449,7 +3469,7 @@ static void handleJsMessage(const std::string& json) {
     if (type == "unlockApp" || type == "setAppLock" || type == "saveChatHistory" ||
         type == "sendPrivate" || type == "sendGroup" ||
         type == "sendFileOffer" || type == "sendFileChunk" ||
-        type == "respondFileOffer") {
+        type == "respondFileOffer" || type == "saveChatBackground") {
         printf("[js->cpp] %s <redacted>\n", type.c_str());
     } else {
         printf("[js->cpp] %s\n", json.c_str());
@@ -3636,6 +3656,7 @@ static void handleJsMessage(const std::string& json) {
         }
         if (!enabled) {
             g_pendingNotificationCount = 0;
+            g_pendingNotificationForce = false;
             KillTimer(g_hwnd, DESKTOP_NOTIFICATION_TIMER);
             if (g_toastWindow) {
                 KillTimer(g_toastWindow, TOAST_ANIMATION_TIMER);
@@ -3667,6 +3688,121 @@ static void handleJsMessage(const std::string& json) {
             const std::string script = "window.setTheme(" + jsString(theme) + ")";
             g_toastWebView->ExecuteScript(utf8ToWide(script).c_str(), nullptr);
         }
+        return;
+    }
+    if (type == "setChatNotificationPreference") {
+        const std::string chatKey = getStr(json, "chatKey");
+        if (chatKey.size() < 6 || chatKey.size() > 134 ||
+            (chatKey.rfind("peer:", 0) != 0 && chatKey.rfind("group:", 0) != 0)) {
+            g_bridge.sendToJs("{\"type\":\"chatNotificationPreferenceFailed\"}");
+            return;
+        }
+        const bool enabled = getBool(json, "enabled");
+        {
+            std::lock_guard<std::mutex> lock(g_chatNotificationMutex);
+            if (enabled) g_mutedChatNotifications.erase(chatKey);
+            else g_mutedChatNotifications.insert(chatKey);
+        }
+        return;
+    }
+    if (type == "testNotification") {
+        queueDesktopNotification("测试通知", "桌面通知工作正常。", "", true);
+        return;
+    }
+    if (type == "saveChatBackground") {
+        const std::string extension = getStr(json, "extension");
+        const std::string encoded = getStr(json, "data");
+        if (encoded.empty() || encoded.size() > 45 * 1024 * 1024) {
+            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"背景文件无效或超过 32 MB\"}");
+            return;
+        }
+        std::vector<unsigned char> bytes;
+        if (!decodeBase64(encoded, bytes) || bytes.empty() ||
+            bytes.size() > 32u * 1024u * 1024u) {
+            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"背景文件无效或超过 32 MB\"}");
+            return;
+        }
+        const auto startsWith = [&bytes](std::initializer_list<unsigned char> signature) {
+            return bytes.size() >= signature.size() &&
+                std::equal(signature.begin(), signature.end(), bytes.begin());
+        };
+        bool valid = false;
+        if (extension == "png") {
+            valid = startsWith({0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a});
+        } else if (extension == "jpg") {
+            valid = startsWith({0xff, 0xd8, 0xff});
+        } else if (extension == "webp") {
+            valid = bytes.size() >= 12 && startsWith({'R', 'I', 'F', 'F'}) &&
+                std::equal(bytes.begin() + 8, bytes.begin() + 12, "WEBP");
+        } else if (extension == "gif") {
+            valid = startsWith({'G', 'I', 'F', '8'}) &&
+                bytes.size() >= 6 && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a';
+        } else if (extension == "bmp") {
+            valid = startsWith({'B', 'M'});
+        } else if (extension == "mp4") {
+            valid = bytes.size() >= 12 && std::equal(bytes.begin() + 4, bytes.begin() + 8, "ftyp");
+        } else if (extension == "avif") {
+            const bool hasAvifHeader = bytes.size() >= 12 &&
+                std::equal(bytes.begin() + 4, bytes.begin() + 8, "ftyp");
+            valid = hasAvifHeader &&
+                (std::equal(bytes.begin() + 8, bytes.begin() + 12, "avif") ||
+                 std::equal(bytes.begin() + 8, bytes.begin() + 12, "avis") ||
+                 std::equal(bytes.begin() + 8, bytes.begin() + 12, "mif1"));
+        } else if (extension == "webm") {
+            valid = startsWith({0x1a, 0x45, 0xdf, 0xa3});
+        }
+        if (!valid) {
+            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"背景文件格式与扩展名不匹配\"}");
+            return;
+        }
+        const std::filesystem::path directory =
+            std::filesystem::path(getExeDirW()) / L"webview_data" / L"chat-background";
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (error) {
+            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"无法创建背景文件目录\"}");
+            return;
+        }
+        const std::filesystem::path target = directory / (L"background." + utf8ToWide(extension));
+        std::filesystem::path temporary = target;
+        temporary += L".tmp";
+        {
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            if (!output || !output.write(reinterpret_cast<const char*>(bytes.data()),
+                                         static_cast<std::streamsize>(bytes.size()))) {
+                output.close();
+                std::filesystem::remove(temporary, error);
+                g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"写入背景文件失败\"}");
+                return;
+            }
+        }
+        if (!MoveFileExW(temporary.c_str(), target.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            std::filesystem::remove(temporary, error);
+            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"保存背景文件失败\"}");
+            return;
+        }
+        for (const auto* oldExtension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+            if (extension == oldExtension) continue;
+            std::filesystem::remove(directory / (L"background." + utf8ToWide(oldExtension)), error);
+            error.clear();
+        }
+        g_bridge.sendToJs("{\"type\":\"chatBackgroundSaved\",\"path\":\"" +
+                          jsonEscape(wideToUtf8(target.wstring())) + "\"}");
+        return;
+    }
+    if (type == "clearChatBackground") {
+        const std::filesystem::path directory =
+            std::filesystem::path(getExeDirW()) / L"webview_data" / L"chat-background";
+        std::error_code error;
+        for (const auto* extension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+            std::filesystem::remove(directory / (L"background." + utf8ToWide(extension)), error);
+            if (error) {
+                g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"删除聊天背景文件失败\"}");
+                return;
+            }
+        }
+        g_bridge.sendToJs("{\"type\":\"chatBackgroundCleared\"}");
         return;
     }
     if (type == "manageGroup") {
@@ -3843,10 +3979,13 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_APP_NATIVE_NOTIFICATION) {
         std::unique_ptr<NativeNotification> notice(
             reinterpret_cast<NativeNotification*>(l));
-        if (notice && g_desktopNotificationsEnabled.load() && !g_appLocked.load()) {
+        if (notice && (g_desktopNotificationsEnabled.load() || notice->force) &&
+            !g_appLocked.load() &&
+            !isChatNotificationMuted(notice->chatKey)) {
             ++g_pendingNotificationCount;
             g_pendingNotificationTitle = std::move(notice->title);
             g_pendingNotificationBody = std::move(notice->body);
+            g_pendingNotificationForce = notice->force;
             showNextDesktopNotification(h);
         }
         return 0;

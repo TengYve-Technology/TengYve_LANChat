@@ -44,6 +44,18 @@ let hasRenderedChat = false;
 let historySelectionMode = false;
 const historySelectedIndexes = new Set();
 let desktopNotificationsEnabled = localStorage.getItem("lanchat.desktopNotifications") !== "false";
+let chatNotificationPreferences = {};
+try {
+  const savedPreferences = JSON.parse(localStorage.getItem("lanchat.chatNotifications") || "{}");
+  if (savedPreferences && typeof savedPreferences === "object" && !Array.isArray(savedPreferences)) {
+    chatNotificationPreferences = savedPreferences;
+  }
+} catch (error) {
+  console.error("Could not restore per-chat notification preferences:", error);
+}
+let chatBackgroundPath = localStorage.getItem("lanchat.chatBackground") || "";
+let chatBackgroundSampleTimer = 0;
+let chatBackgroundNeedsPlate = true;
 let notificationPosition = localStorage.getItem("lanchat.notificationPosition") || "top-right";
 if (!["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].includes(notificationPosition)) {
   notificationPosition = "top-right";
@@ -53,7 +65,7 @@ let animationSpeed = Number(localStorage.getItem("lanchat.animationSpeed")) || 1
 if (!Number.isFinite(animationSpeed)) animationSpeed = 100;
 animationSpeed = Math.max(50, Math.min(200, animationSpeed));
 let accentColor = localStorage.getItem("lanchat.accentColor") || "purple";
-if (!["purple", "blue", "teal", "rose"].includes(accentColor)) accentColor = "purple";
+if (!["purple", "blue", "teal", "rose", "white"].includes(accentColor)) accentColor = "purple";
 let themePreference = localStorage.getItem("lanchat.theme") || "system";
 if (!["system", "light", "dark"].includes(themePreference)) themePreference = "system";
 let settingsThemeOriginal = themePreference;
@@ -91,6 +103,10 @@ const accentPalettes = {
     light: ["#ba1a45", "#ffffff", "#ffd9df", "#400010", "#76565d", "#ffffff", "#f4dde1", "#2b151a", "#815343", "#ffffff", "#ffdccb", "#311306"],
     dark: ["#ffb2bd", "#67001d", "#8f1132", "#ffd9df", "#e6bdc5", "#43292e", "#5c3f45", "#ffd9df", "#f2bfa6", "#492a1d", "#623f2f", "#ffdccb"],
   },
+  white: {
+    light: ["#ffffff", "#111111", "#ffffff", "#111111", "#ffffff", "#111111", "#f5f5f5", "#111111", "#ffffff", "#111111", "#f5f5f5", "#111111"],
+    dark: ["#ffffff", "#111111", "#ffffff", "#111111", "#ffffff", "#111111", "#f5f5f5", "#111111", "#ffffff", "#111111", "#f5f5f5", "#111111"],
+  },
 };
 
 const accentColorTokens = [
@@ -104,6 +120,7 @@ function applyAccentColor() {
     (themePreference === "system" && systemDarkMode.matches);
   const palette = accentPalettes[accentColor][dark ? "dark" : "light"];
   const root = document.documentElement;
+  root.dataset.accent = accentColor;
   accentColorTokens.forEach((token, index) => {
     root.style.setProperty(`--md-sys-color-${token}`, palette[index]);
   });
@@ -123,10 +140,8 @@ function applyAccentColor() {
         "surface-container-highest": ["#e6e0e9", 87],
       };
   for (const [token, [surface, basePercent]] of Object.entries(surfaceContainers)) {
-    root.style.setProperty(
-      `--md-sys-color-${token}`,
-      `color-mix(in srgb, ${surface} ${basePercent}%, ${palette[0]} ${100 - basePercent}%)`
-    );
+    root.style.setProperty(`--md-sys-color-${token}`,
+      `color-mix(in srgb, ${surface} ${basePercent}%, ${palette[0]} ${100 - basePercent}%)`);
   }
   root.style.setProperty(
     "--md-sys-color-surface-variant",
@@ -136,6 +151,12 @@ function applyAccentColor() {
     "--md-sys-color-outline-variant",
     `color-mix(in srgb, ${dark ? "#49454f" : "#cac4d0"} 80%, ${palette[0]} 20%)`
   );
+  root.style.setProperty("--md-sys-color-surface", dark ? "#141218" : "#fef7ff");
+  root.style.setProperty("--md-sys-color-on-surface", dark ? "#e6e0e9" : "#1d1b20");
+  root.style.setProperty("--md-sys-color-on-surface-variant", dark ? "#cac4d0" : "#49454f");
+  root.style.setProperty("--md-sys-color-outline", dark ? "#938f99" : "#79747e");
+  root.style.setProperty("--md-sys-color-inverse-surface", dark ? "#e6e0e9" : "#322f35");
+  root.style.setProperty("--md-sys-color-inverse-on-surface", dark ? "#322f35" : "#f5eff7");
   for (const choice of document.querySelectorAll(".accent-choice")) {
     const selected = choice.dataset.accent === accentColor;
     choice.setAttribute("aria-checked", String(selected));
@@ -178,6 +199,7 @@ systemDarkMode.addEventListener("change", () => {
   if (themePreference === "system") {
     applyTheme();
     syncNotificationTheme();
+    configureChatBackground(chatBackgroundPath);
   }
 });
 
@@ -201,6 +223,18 @@ function refreshLocalIpsUntilLoaded() {
 }
 
 function chatKey(c) { return c ? c.type + ":" + c.id : null; }
+function isChatNotificationsMuted(chat) {
+  return Boolean(chat && chatNotificationPreferences[chatKey(chat)] === true);
+}
+function setChatNotificationsMuted(chat, muted) {
+  if (!chat) return;
+  const key = chatKey(chat);
+  if (muted) chatNotificationPreferences[key] = true;
+  else delete chatNotificationPreferences[key];
+  localStorage.setItem("lanchat.chatNotifications", JSON.stringify(chatNotificationPreferences));
+  post({ type: "setChatNotificationPreference", chatKey: key, enabled: !muted });
+  render();
+}
 function currentMessages() {
   const k = chatKey(state.currentChat);
   return k ? (state.messages[k] || []) : [];
@@ -229,8 +263,28 @@ function normalizeKatexDelimiters(value) {
   return source;
 }
 
+function limitMarkdownQuoteDepth(value) {
+  let inFence = false;
+  let fenceMarker = "";
+  return String(value || "").split("\n").filter(line => {
+    const fence = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = fence[1][0];
+      } else if (fence[1][0] === fenceMarker) {
+        inFence = false;
+      }
+      return true;
+    }
+    if (inFence) return true;
+    const quote = /^ {0,3}(?:> ?)+/.exec(line);
+    return !quote || (quote[0].match(/>/g) || []).length <= 6;
+  }).join("\n");
+}
+
 function renderMarkdown(value) {
-  const html = window.marked.parse(normalizeKatexDelimiters(value), {
+  const html = window.marked.parse(normalizeKatexDelimiters(limitMarkdownQuoteDepth(value)), {
     gfm: true,
     breaks: true,
     html: true,
@@ -344,6 +398,133 @@ function localFileUrl(path) {
   if (!drivePath) return "";
   const pathSegments = drivePath[2].split("/").map(encodeURIComponent);
   return `file:///${drivePath[1]}/${pathSegments.join("/")}`;
+}
+function colorContrast(first, second) {
+  const luminance = color => {
+    const linear = color.map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+  };
+  const a = luminance(first);
+  const b = luminance(second);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+function sampleChatBackground() {
+  const layer = $("chat-background-layer");
+  const media = $("chat-background-video").hidden
+    ? $("chat-background-image") : $("chat-background-video");
+  if (!chatBackgroundPath || media.hidden ||
+      (media instanceof HTMLVideoElement && media.readyState < 2) ||
+      (media instanceof HTMLImageElement && !media.complete)) return;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 16;
+    canvas.height = 16;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) throw new Error("Could not sample the chat background");
+    const surface = getComputedStyle(layer.closest(".chat")).backgroundColor;
+    context.fillStyle = surface;
+    context.fillRect(0, 0, 16, 16);
+    context.drawImage(media, 0, 0, 16, 16);
+    const pixels = context.getImageData(0, 0, 16, 16).data;
+    const average = [0, 0, 0];
+    for (let index = 0; index < pixels.length; index += 4) {
+      average[0] += pixels[index];
+      average[1] += pixels[index + 1];
+      average[2] += pixels[index + 2];
+    }
+    const inverse = average.map(channel => Math.round(255 - channel / 256));
+    const blackContrast = colorContrast(inverse, [0, 0, 0]);
+    const whiteContrast = colorContrast(inverse, [255, 255, 255]);
+    document.documentElement.style.setProperty("--chat-background-plate",
+      blackContrast >= whiteContrast ? "rgba(0, 0, 0, .82)" : "rgba(255, 255, 255, .86)");
+    let minimumContrast = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < pixels.length; index += 4) {
+      minimumContrast = Math.min(minimumContrast,
+        colorContrast(inverse, [pixels[index], pixels[index + 1], pixels[index + 2]]));
+    }
+    document.documentElement.style.setProperty("--chat-background-text", `rgb(${inverse.join(" ")})`);
+    chatBackgroundNeedsPlate = minimumContrast < 4.5;
+    layer.closest(".chat").classList.toggle("chat-background-needs-plate", chatBackgroundNeedsPlate);
+    for (const message of $("messages").querySelectorAll(".chat-background-message")) {
+      message.classList.toggle("chat-background-needs-plate", chatBackgroundNeedsPlate);
+    }
+  } catch (error) {
+    console.warn("Could not sample the chat background; keeping message text backed:", error);
+    const dark = themePreference === "dark" ||
+      (themePreference === "system" && systemDarkMode.matches);
+    document.documentElement.style.setProperty("--chat-background-text", dark ? "#ffffff" : "#111111");
+    document.documentElement.style.setProperty("--chat-background-plate",
+      dark ? "rgba(0, 0, 0, .82)" : "rgba(255, 255, 255, .86)");
+    chatBackgroundNeedsPlate = true;
+    layer.closest(".chat").classList.add("chat-background-needs-plate");
+    for (const message of $("messages").querySelectorAll(".chat-background-message")) {
+      message.classList.add("chat-background-needs-plate");
+    }
+  }
+}
+function configureChatBackground(path) {
+  chatBackgroundPath = path || "";
+  if (chatBackgroundSampleTimer) clearInterval(chatBackgroundSampleTimer);
+  chatBackgroundSampleTimer = 0;
+  const layer = $("chat-background-layer");
+  const image = $("chat-background-image");
+  const video = $("chat-background-video");
+  const chat = layer.closest(".chat");
+  chat.classList.toggle("chat-background-active", Boolean(chatBackgroundPath));
+  chat.classList.remove("chat-background-needs-plate");
+  if (!chatBackgroundPath) {
+    image.removeAttribute("src");
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    image.hidden = true;
+    video.hidden = true;
+    layer.hidden = true;
+    $("chat-background-status").textContent = "尚未设置聊天框背景。";
+    renderChat();
+    return;
+  }
+  const url = localFileUrl(chatBackgroundPath);
+  if (!url) {
+    console.error("Invalid saved chat background path");
+    toast("聊天框背景路径无效");
+    return;
+  }
+  const extension = /\.([a-z0-9]+)$/i.exec(chatBackgroundPath)?.[1].toLowerCase();
+  layer.hidden = false;
+  image.hidden = true;
+  video.hidden = true;
+  if (["mp4", "webm"].includes(extension)) {
+    video.onloadeddata = () => {
+      sampleChatBackground();
+      video.play().catch(error => {
+        console.warn("Chat background video autoplay failed:", error);
+        toast("背景视频播放失败");
+      });
+    };
+    video.onerror = () => toast("无法加载聊天框背景视频");
+    video.hidden = false;
+    video.src = url;
+    $("chat-background-status").textContent = "已设置短视频背景。";
+  } else {
+    image.onload = sampleChatBackground;
+    image.onerror = () => toast("无法加载聊天框背景图片");
+    image.hidden = false;
+    image.src = url;
+    $("chat-background-status").textContent = "已设置图片或动图背景。";
+  }
+  chatBackgroundSampleTimer = window.setInterval(sampleChatBackground, 1200);
+  renderChat();
+}
+function updateChatBackgroundBounds() {
+  const chat = $("chat-background-layer").closest(".chat");
+  const headerHeight = chat.querySelector(".chat-header").getBoundingClientRect().height;
+  const composerHeight = chat.querySelector(".composer").getBoundingClientRect().height;
+  chat.style.setProperty("--chat-header-height", `${headerHeight}px`);
+  chat.style.setProperty("--chat-composer-height", `${composerHeight}px`);
 }
 function imageSourceForMessage(message) {
   if ((Number(message.size) || 0) > MAX_IMAGE_PREVIEW_BYTES ||
@@ -680,7 +861,7 @@ function renderSidebar() {
     div.innerHTML = `
       <div class="item-avatar">${escapeHtml(initials(chat.name))}</div>
       <div class="item-body">
-        <div class="item-title">${isGroup ? "群聊 · " : ""}${escapeHtml(chat.name || chat.id)}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}${!isGroup && isPeerBlocked(chat.id) ? '<span class="blocked-badge">已拉黑</span>' : ""}</div>
+        <div class="item-title">${isGroup ? "群聊 · " : ""}${escapeHtml(chat.name || chat.id)}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}${!isGroup && isPeerBlocked(chat.id) ? '<span class="blocked-badge">已拉黑</span>' : ""}${isChatNotificationsMuted(chat) ? '<span class="notification-muted-icon" title="此会话已关闭通知" aria-label="此会话已关闭通知">🔕</span>' : ""}</div>
         <div class="chat-preview-row">
           <div class="item-sub chat-preview">${escapeHtml(lastMessage ? (lastMessage.retracted ? "撤回了一条消息" : lastMessage.type === "file" ? `文件：${lastMessage.name}` : lastMessage.text) : isGroup ? `${chat.memberCount || 0} 人` : chat.id)}</div>
           ${unread ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : ""}
@@ -729,6 +910,7 @@ function renderChat() {
     header.textContent = "选择一个会话";
     sub.textContent = "";
     $("btn-group-manage").hidden = true;
+    $("btn-chat-notifications").hidden = true;
     $("btn-peer-block").hidden = true;
     $("btn-delete-history").hidden = true;
     $("btn-history-select-all").hidden = true;
@@ -743,12 +925,16 @@ function renderChat() {
   }
 
   const isGroup = state.currentChat.type === "group";
+  const notificationsMuted = isChatNotificationsMuted(state.currentChat);
   const peerBlocked = !isGroup && isPeerBlocked(state.currentChat.id);
   const peerOnline = isGroup || state.online.some(peer => peer.ip === state.currentChat.id);
   const newerPeer = isGroup
     ? groupHasNewerPeer(state.currentChat.id)
     : peerOnline && localVersionRelationToPeer(state.currentChat.id) < 0;
   $("btn-group-manage").hidden = !isGroup;
+  $("btn-chat-notifications").hidden = false;
+  $("btn-chat-notifications").textContent = notificationsMuted ? "开启通知" : "关闭通知";
+  $("btn-chat-notifications").setAttribute("aria-pressed", String(notificationsMuted));
   $("btn-peer-block").hidden = isGroup;
   $("btn-peer-block").textContent = peerBlocked ? "取消拉黑" : "拉黑";
   $("btn-peer-block").disabled = pendingPeerBlockChanges.has(state.currentChat.id);
@@ -774,6 +960,10 @@ function renderChat() {
     const div = document.createElement("div");
     div.className = "msg" + (m.me ? " me" : "") +
       (state.animatedMessageIds.has(m.id) ? " msg-enter" : "");
+    if (chatBackgroundPath) {
+      div.classList.add("chat-background-message");
+      if (chatBackgroundNeedsPlate) div.classList.add("chat-background-needs-plate");
+    }
     if (historySelectionMode) {
       div.classList.add("history-selectable");
       if (historySelectedIndexes.has(messageIndex)) div.classList.add("history-selected");
@@ -1194,6 +1384,11 @@ function activateAfterHistoryLoad() {
   $("lock-error").textContent = "";
   desktopNotificationsEnabled = localStorage.getItem("lanchat.desktopNotifications") !== "false";
   post({ type: "setNotificationPreference", enabled: desktopNotificationsEnabled });
+  for (const [chatKey, muted] of Object.entries(chatNotificationPreferences)) {
+    if (muted === true && /^(peer|group):.{1,128}$/.test(chatKey)) {
+      post({ type: "setChatNotificationPreference", chatKey, enabled: false });
+    }
+  }
   notificationPosition = localStorage.getItem("lanchat.notificationPosition") || "top-right";
   if (!["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"].includes(notificationPosition)) {
     notificationPosition = "top-right";
@@ -1445,6 +1640,71 @@ function openSettings() {
   post({ type: "getState" });
 }
 $("btn-settings").onclick = openSettings;
+$("btn-chat-notifications").onclick = () => {
+  if (!state.currentChat) return;
+  setChatNotificationsMuted(state.currentChat, !isChatNotificationsMuted(state.currentChat));
+};
+$("btn-test-notification").onclick = () => post({ type: "testNotification" });
+$("btn-chat-background").onclick = () => $("chat-background-file").click();
+$("chat-background-file").addEventListener("change", async event => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  if (file.size > MAX_IMAGE_PREVIEW_BYTES) {
+    toast("背景文件不能超过 32 MB");
+    return;
+  }
+  const ext = /\.([a-z0-9]+)$/i.exec(file.name)?.[1].toLowerCase() || "";
+  const supportedImage = ["apng", "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"].includes(ext) &&
+    (!file.type || file.type.startsWith("image/"));
+  const supportedVideo = ["mp4", "webm"].includes(ext) &&
+    (!file.type || ["video/mp4", "video/webm"].includes(file.type));
+  if (!supportedImage && !supportedVideo) {
+    toast("请选择支持的图片、动图或 MP4/WebM 短视频");
+    return;
+  }
+  let extension = ext === "jpeg" ? "jpg" : ext === "apng" ? "png" : ext;
+  if (supportedVideo) {
+    const url = URL.createObjectURL(file);
+    try {
+      const duration = await new Promise((resolve, reject) => {
+        const video = document.createElement("video");
+        video.preload = "metadata";
+        video.onloadedmetadata = () => resolve(video.duration);
+        video.onerror = () => reject(new Error("无法读取视频时长"));
+        video.src = url;
+      });
+      if (!Number.isFinite(duration) || duration <= 0 || duration > 3) {
+        toast("背景视频必须在 3 秒以内");
+        return;
+      }
+    } catch (error) {
+      console.error("Could not inspect chat background video:", error);
+      toast("无法读取视频时长");
+      return;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  $("chat-background-status").textContent = "正在保存背景…";
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("无法读取背景文件"));
+      reader.readAsDataURL(file);
+    });
+    if (typeof dataUrl !== "string") throw new Error("无法读取背景文件");
+    post({ type: "saveChatBackground", extension, data: dataUrl.slice(dataUrl.indexOf(",") + 1) });
+  } catch (error) {
+    console.error("Could not read the selected chat background:", error);
+    $("chat-background-status").textContent = "背景文件读取失败。";
+    toast("读取背景文件失败");
+  }
+});
+$("btn-clear-chat-background").onclick = () => {
+  post({ type: "clearChatBackground" });
+};
 $("btn-settings-cancel").onclick = () => {
   themePreference = settingsThemeOriginal;
   $("setting-theme").value = themePreference;
@@ -2127,6 +2387,23 @@ function handleMessage(e) {
     case "notificationThemeFailed":
       toast("通知主题同步失败");
       break;
+    case "chatNotificationPreferenceFailed":
+      toast("单个会话的通知设置失败");
+      break;
+    case "chatBackgroundSaved":
+      localStorage.setItem("lanchat.chatBackground", msg.path);
+      configureChatBackground(msg.path);
+      toast("聊天框背景已保存");
+      break;
+    case "chatBackgroundCleared":
+      localStorage.removeItem("lanchat.chatBackground");
+      configureChatBackground("");
+      toast("聊天框背景已清除");
+      break;
+    case "chatBackgroundFailed":
+      $("chat-background-status").textContent = msg.message || "背景保存失败。";
+      toast(msg.message || "聊天框背景保存失败");
+      break;
     case "chatHistorySaved":
       if (legacyHistoryPending) {
         localStorage.removeItem("lanchat.chatState.v1");
@@ -2196,5 +2473,7 @@ function bootWhenWebViewReady() {
 }
 
 setChatFontSize(chatFontSize);
+updateChatBackgroundBounds();
+new ResizeObserver(updateChatBackgroundBounds).observe($("chat-background-layer").closest(".chat"));
 $("lock-form").hidden = true;
 bootWhenWebViewReady();
