@@ -537,9 +537,14 @@ html, body {
 .msg.me .markdown-body a { color: inherit; }
 .markdown-body hr { border: 0; border-top: 1px solid var(--md-sys-color-outline-variant); }
 .markdown-body .katex { color: inherit; }
+.markdown-body .katex-display { margin: 0.5em 0; }
+.markdown-body .katex-display > .katex { white-space: normal; }
+.markdown-body .katex-display > .katex > .katex-html > .katex-base {
+  margin: 0.25em 0;
+}
 .markdown-body .katex-display {
   max-width: 100%;
-  overflow-x: auto;
+  overflow-x: visible;
   overflow-y: hidden;
   color: inherit;
 }
