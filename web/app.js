@@ -213,6 +213,7 @@ function escapeHtml(s) {
 const markdownRenderer = new window.marked.Renderer();
 markdownRenderer.html = token => escapeHtml(token.text);
 window.marked.use(window.markedKatex({
+  nonStandard: true,
   throwOnError: false,
   maxExpand: 1000,
   strict: false,
