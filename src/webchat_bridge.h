@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <minwindef.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shlwapi.h>
 
 #ifdef interface
@@ -131,6 +132,18 @@ private:
             bridge->webview_->add_WebMessageReceived(msgH, &tok);
             msgH->Release();
 
+            ExternalLinkHandler* externalLinkHandler = new ExternalLinkHandler();
+            EventRegistrationToken externalLinkToken{};
+            const HRESULT externalLinkResult =
+                bridge->webview_->add_NewWindowRequested(
+                    externalLinkHandler, &externalLinkToken);
+            externalLinkHandler->Release();
+            if (FAILED(externalLinkResult)) {
+                printf("[webview] external link handler registration failed: 0x%08lx\n",
+                       externalLinkResult);
+                fflush(stdout);
+            }
+
             std::wstring navigationUrl = bridge->startUrl_;
             ICoreWebView2_3* webview3 = nullptr;
             if (SUCCEEDED(bridge->webview_->QueryInterface(
@@ -175,6 +188,63 @@ private:
                 CoTaskMemFree(raw);
                 if (bridge->onMessage) bridge->onMessage(utf8);
             }
+            return S_OK;
+        }
+    };
+
+    struct ExternalLinkHandler : ICoreWebView2NewWindowRequestedEventHandler {
+        LONG ref = 1;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (riid == IID_IUnknown ||
+                riid == IID_ICoreWebView2NewWindowRequestedEventHandler) {
+                *ppv = this;
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            LONG remaining = --ref;
+            if (!remaining) delete this;
+            return remaining;
+        }
+        HRESULT STDMETHODCALLTYPE Invoke(
+            ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) override {
+            const HRESULT handledResult = args->put_Handled(TRUE);
+            if (FAILED(handledResult)) {
+                printf("[webview] could not suppress external popup: 0x%08lx\n",
+                       handledResult);
+                fflush(stdout);
+                return handledResult;
+            }
+
+            LPWSTR uri = nullptr;
+            const HRESULT uriResult = args->get_Uri(&uri);
+            if (FAILED(uriResult) || !uri) {
+                printf("[webview] could not read external link URL: 0x%08lx\n",
+                       uriResult);
+                fflush(stdout);
+                CoTaskMemFree(uri);
+                return S_OK;
+            }
+
+            const bool allowed = _wcsnicmp(uri, L"https://", 8) == 0 ||
+                _wcsnicmp(uri, L"http://", 7) == 0;
+            if (allowed) {
+                const HINSTANCE result = ShellExecuteW(
+                    nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
+                if (reinterpret_cast<INT_PTR>(result) <= 32) {
+                    printf("[webview] could not open link in default browser: %ld\n",
+                           reinterpret_cast<INT_PTR>(result));
+                    fflush(stdout);
+                }
+            } else {
+                printf("[webview] blocked non-HTTP(S) external link\n");
+                fflush(stdout);
+            }
+            CoTaskMemFree(uri);
             return S_OK;
         }
     };

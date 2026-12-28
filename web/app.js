@@ -238,8 +238,26 @@ function renderMarkdown(value) {
   });
   const fragment = window.DOMPurify.sanitize(html, {
     RETURN_DOM_FRAGMENT: true,
-    FORBID_TAGS: ["img", "iframe", "form", "input", "button", "audio", "video", "source", "object", "embed"],
+    FORBID_TAGS: ["iframe", "form", "input", "button", "audio", "video", "source", "object", "embed"],
   });
+  for (const image of fragment.querySelectorAll("img[src]")) {
+    let url;
+    try {
+      url = new URL(image.getAttribute("src"));
+    } catch {
+      image.remove();
+      continue;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      image.remove();
+      continue;
+    }
+    image.src = url.href;
+    image.className = "markdown-image";
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.referrerPolicy = "no-referrer";
+  }
   for (const link of fragment.querySelectorAll("a[href]")) {
     let url;
     try {
