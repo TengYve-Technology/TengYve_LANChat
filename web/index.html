@@ -113,10 +113,6 @@
             <button class="tonal-mini" id="btn-history-selection-cancel" hidden>取消</button>
           </div>
         </div>
-        <div class="chat-background-layer" id="chat-background-layer" aria-hidden="true" hidden>
-          <img id="chat-background-image" alt="">
-          <video id="chat-background-video" muted loop playsinline></video>
-        </div>
         <div class="messages" id="messages"></div>
         <div class="composer">
           <div class="composer-input">
@@ -194,8 +190,15 @@
       <input class="dialog-input" id="settings-name" type="text" maxlength="64" autocomplete="nickname">
       <div class="settings-row">
         <span class="settings-hint">仅允许中文和可见 ASCII 字符（可含空格）；不允许特殊/不可见字符、换行和反斜杠；名称会广播给局域网设备</span>
-        <button class="text-btn" id="btn-reset-name">恢复默认名</button>
+        <button class="text-btn" id="btn-reset-name">重置</button>
       </div>
+      <label class="settings-label" for="settings-luogu-id">洛谷用户 ID（可选）</label>
+      <div class="luogu-profile-setting">
+        <input class="dialog-input" id="settings-luogu-id" type="text" inputmode="numeric"
+          maxlength="12" autocomplete="off" placeholder="例如：1">
+        <img id="settings-luogu-avatar" alt="洛谷头像预览" hidden>
+      </div>
+      <div class="settings-hint" id="settings-luogu-status">填写洛谷用户 ID 后会同步其用户名和头像；使用洛谷用户名时不可编辑，清空 ID 可恢复自定义名称。</div>
       <label class="settings-label">本机 IP 地址</label>
       <div class="ip-box" id="settings-device-ip"></div>
       <label class="settings-label">黑名单</label>
@@ -223,14 +226,33 @@
         <md-select-option value="light"><span slot="headline">浅色</span></md-select-option>
         <md-select-option value="dark"><span slot="headline">深色</span></md-select-option>
       </md-outlined-select>
-      <label class="settings-label" for="btn-chat-background">聊天框背景</label>
-      <input id="chat-background-file" type="file"
+      <label class="settings-label" for="btn-bubble-profile">我的聊天气泡</label>
+      <input id="bubble-profile-file" type="file"
         accept="image/png,image/apng,image/jpeg,image/webp,image/gif,image/bmp,image/avif,video/mp4,video/webm" hidden>
       <div class="settings-row">
-        <button class="tonal-mini" id="btn-chat-background" type="button">选择背景图片或短视频</button>
-        <button class="text-btn" id="btn-clear-chat-background" type="button">清除背景</button>
+        <button class="tonal-mini" id="btn-bubble-profile" type="button">自定义我的气泡</button>
+        <button class="text-btn" id="btn-clear-bubble-profile" type="button">恢复默认</button>
       </div>
-      <div class="settings-hint" id="chat-background-status">支持 PNG/APNG、JPEG、WebP、GIF、BMP、AVIF 图片及 3 秒内 MP4/WebM 视频，最大 32 MB。</div>
+      <div class="settings-hint" id="bubble-profile-status">仅影响你发出的聊天气泡。在线聊天对象和群成员立即同步；离线设备下次连接后同步。图片/动图最大 8 MB；视频原文件最大 30 MB，由 FFmpeg 快速压缩到 8 MB 以内。视频时长不超过 1 分钟；超过 17 秒仅播放前 7 秒和末尾 10 秒。</div>
+      <label class="notification-setting bubble-card-setting">
+        <input id="setting-bubble-card" type="checkbox" checked>
+        <span>显示文字衬底</span>
+      </label>
+      <label class="settings-label" for="setting-bubble-text-color">无衬底时的文字颜色</label>
+      <div class="bubble-text-color-setting">
+        <input id="setting-bubble-text-color" type="color" value="#ffffff">
+        <span class="settings-hint">关闭文字衬底后使用此颜色。</span>
+      </div>
+      <label class="settings-label">预览</label>
+      <div class="bubble-preview-surface" aria-label="聊天气泡效果预览">
+        <div class="msg me bubble-preview-message" id="bubble-profile-preview">
+          <div class="bubble-content">
+            <div class="meta"><span id="bubble-preview-name">我</span><time class="msg-time">12:34</time></div>
+            <div class="markdown-body"><p>这是一条聊天消息预览。</p></div>
+          </div>
+        </div>
+      </div>
+      <div class="settings-hint">预览仅展示你发出的聊天气泡。</div>
       <label class="settings-label">主题颜色</label>
       <div class="accent-choices" id="accent-choices" role="radiogroup" aria-label="主题颜色">
         <button class="accent-choice" type="button" role="radio" aria-label="紫罗兰" aria-checked="true" data-accent="purple"><span></span></button>

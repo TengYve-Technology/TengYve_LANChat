@@ -399,6 +399,18 @@ struct NativeNotification {
     bool force = false;
 };
 
+struct IncomingBubbleProfile {
+    std::string extension;
+    std::vector<unsigned char> data;
+    std::vector<bool> receivedChunks;
+    size_t receivedBytes = 0;
+    std::chrono::steady_clock::time_point createdAt;
+};
+static std::mutex g_bubbleTransferMutex;
+static std::unordered_map<std::string, IncomingBubbleProfile> g_incomingBubbleProfiles;
+static std::mutex g_bubbleSendMutex;
+static std::atomic<uint64_t> g_bubbleTransferSequence{1};
+
 static std::string jsonEscape(const std::string& s);
 static std::wstring utf8ToWide(const std::string& value) {
     if (value.empty()) return {};
@@ -1065,6 +1077,51 @@ static std::string getStr(const std::string& json, const char* key) {
             }
             default: return {};
         }
+    }
+    return {};
+}
+static std::string getJsonObject(const std::string& json, const std::string& key) {
+    const std::string token = "\"" + key + "\"";
+    for (size_t position = 0; position < json.size();) {
+        if (json[position] != '"') {
+            ++position;
+            continue;
+        }
+        const size_t stringStart = position++;
+        bool escaped = false;
+        while (position < json.size()) {
+            const char ch = json[position++];
+            if (!escaped && ch == '"') break;
+            if (!escaped && ch == '\\') escaped = true;
+            else escaped = false;
+        }
+        if (position > json.size() || json.substr(stringStart, position - stringStart) != token)
+            continue;
+        size_t valueStart = position;
+        while (valueStart < json.size() &&
+               std::isspace(static_cast<unsigned char>(json[valueStart]))) ++valueStart;
+        if (valueStart >= json.size() || json[valueStart++] != ':') continue;
+        while (valueStart < json.size() &&
+               std::isspace(static_cast<unsigned char>(json[valueStart]))) ++valueStart;
+        if (valueStart >= json.size() || json[valueStart] != '{') continue;
+
+        size_t depth = 0;
+        bool inString = false;
+        escaped = false;
+        for (size_t end = valueStart; end < json.size(); ++end) {
+            const char ch = json[end];
+            if (inString) {
+                if (!escaped && ch == '"') inString = false;
+                if (!escaped && ch == '\\') escaped = true;
+                else escaped = false;
+                continue;
+            }
+            if (ch == '"') inString = true;
+            else if (ch == '{') ++depth;
+            else if (ch == '}' && --depth == 0)
+                return json.substr(valueStart, end - valueStart + 1);
+        }
+        return {};
     }
     return {};
 }
@@ -2307,6 +2364,559 @@ static bool decodeBase64(const std::string& text, std::vector<unsigned char>& ou
     return true;
 }
 
+static constexpr size_t BUBBLE_PROFILE_MAX_BYTES = 30u * 1024u * 1024u;
+static constexpr size_t BUBBLE_PROFILE_IMAGE_MAX_BYTES = 8u * 1024u * 1024u;
+static constexpr size_t BUBBLE_PROFILE_VIDEO_OUTPUT_MAX_BYTES = 8u * 1024u * 1024u;
+static constexpr size_t BUBBLE_PROFILE_CHUNK_BYTES = 48u * 1024u;
+static constexpr size_t BUBBLE_PROFILE_MAX_CHUNKS =
+    (BUBBLE_PROFILE_MAX_BYTES + BUBBLE_PROFILE_CHUNK_BYTES - 1) /
+    BUBBLE_PROFILE_CHUNK_BYTES;
+static bool isSafeFileId(const std::string& fileId);
+
+static std::string encodeBase64(const unsigned char* data, size_t size) {
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string encoded;
+    encoded.reserve(((size + 2) / 3) * 4);
+    for (size_t index = 0; index < size; index += 3) {
+        const uint32_t first = data[index];
+        const uint32_t second = index + 1 < size ? data[index + 1] : 0;
+        const uint32_t third = index + 2 < size ? data[index + 2] : 0;
+        const uint32_t value = (first << 16) | (second << 8) | third;
+        encoded.push_back(alphabet[(value >> 18) & 0x3f]);
+        encoded.push_back(alphabet[(value >> 12) & 0x3f]);
+        encoded.push_back(index + 1 < size ? alphabet[(value >> 6) & 0x3f] : '=');
+        encoded.push_back(index + 2 < size ? alphabet[value & 0x3f] : '=');
+    }
+    return encoded;
+}
+
+static bool isBubbleProfileExtension(const std::string& extension) {
+    return extension == "png" || extension == "jpg" || extension == "webp" ||
+        extension == "gif" || extension == "bmp" || extension == "avif" ||
+        extension == "mp4" || extension == "webm";
+}
+
+static size_t bubbleProfileMaximumBytes(const std::string& extension) {
+    return extension == "mp4" || extension == "webm"
+        ? BUBBLE_PROFILE_VIDEO_OUTPUT_MAX_BYTES : BUBBLE_PROFILE_IMAGE_MAX_BYTES;
+}
+
+static size_t bubbleProfileInputMaximumBytes(const std::string& extension) {
+    return extension == "mp4" || extension == "webm"
+        ? BUBBLE_PROFILE_MAX_BYTES : BUBBLE_PROFILE_IMAGE_MAX_BYTES;
+}
+
+static bool isValidBubbleTextColor(const std::string& color) {
+    return color.size() == 7 && color[0] == '#' &&
+        std::all_of(color.begin() + 1, color.end(), [](unsigned char ch) {
+            return std::isxdigit(ch) != 0;
+        });
+}
+
+static bool isValidLuoguId(const std::string& id) {
+    return id.size() <= 12 &&
+        std::all_of(id.begin(), id.end(), [](unsigned char ch) {
+            return std::isdigit(ch) != 0;
+        });
+}
+
+static void sendBubbleAppearanceToPeer(
+    const std::string& ip, bool showCard,
+    const std::string& textColor, const std::string& luoguId);
+
+static bool isValidBubbleProfileData(
+    const std::string& extension, const std::vector<unsigned char>& bytes) {
+    const auto startsWith = [&bytes](std::initializer_list<unsigned char> signature) {
+        return bytes.size() >= signature.size() &&
+            std::equal(signature.begin(), signature.end(), bytes.begin());
+    };
+    if (extension == "png")
+        return startsWith({0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a});
+    if (extension == "jpg") return startsWith({0xff, 0xd8, 0xff});
+    if (extension == "webp")
+        return bytes.size() >= 12 && startsWith({'R', 'I', 'F', 'F'}) &&
+            std::equal(bytes.begin() + 8, bytes.begin() + 12, "WEBP");
+    if (extension == "gif")
+        return startsWith({'G', 'I', 'F', '8'}) && bytes.size() >= 6 &&
+            (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a';
+    if (extension == "bmp") return startsWith({'B', 'M'});
+    if (extension == "mp4")
+        return bytes.size() >= 12 && std::equal(bytes.begin() + 4, bytes.begin() + 8, "ftyp");
+    if (extension == "avif") {
+        const bool hasAvifHeader = bytes.size() >= 12 &&
+            std::equal(bytes.begin() + 4, bytes.begin() + 8, "ftyp");
+        return hasAvifHeader &&
+            (std::equal(bytes.begin() + 8, bytes.begin() + 12, "avif") ||
+             std::equal(bytes.begin() + 8, bytes.begin() + 12, "avis") ||
+             std::equal(bytes.begin() + 8, bytes.begin() + 12, "mif1"));
+    }
+    if (extension == "webm") return startsWith({0x1a, 0x45, 0xdf, 0xa3});
+    return false;
+}
+
+static std::filesystem::path bubbleProfileDirectory() {
+    return std::filesystem::path(getExeDirW()) / L"webview_data" / L"bubble-profiles";
+}
+
+static std::string bubblePeerSlug(const std::string& ip) {
+    std::string slug;
+    slug.reserve(std::min<size_t>(ip.size(), 64));
+    for (const unsigned char ch : ip) {
+        if (slug.size() >= 64) break;
+        slug.push_back(std::isalnum(ch) ? static_cast<char>(ch) : '_');
+    }
+    return slug.empty() ? "peer" : slug;
+}
+
+static std::filesystem::path bubbleProfilePath(
+    const std::string& owner, const std::string& extension) {
+    return bubbleProfileDirectory() /
+        (utf8ToWide(owner) + L"." + utf8ToWide(extension));
+}
+
+static bool removeBubbleProfileFiles(const std::string& owner) {
+    std::error_code error;
+    for (const char* extension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+        std::filesystem::remove(bubbleProfilePath(owner, extension), error);
+        if (error) return false;
+    }
+    return true;
+}
+
+static bool removeLegacyBubbleFiles() {
+    const auto directory = std::filesystem::path(getExeDirW()) /
+        L"webview_data" / L"chat-background";
+    std::error_code error;
+    for (const char* extension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+        std::filesystem::remove(directory / (L"background." + utf8ToWide(extension)), error);
+        if (error) return false;
+    }
+    return true;
+}
+
+static bool saveBubbleProfileFile(
+    const std::string& owner, const std::string& extension,
+    const std::vector<unsigned char>& bytes, std::filesystem::path& savedPath) {
+    if (!isBubbleProfileExtension(extension) || bytes.empty() ||
+        bytes.size() > bubbleProfileMaximumBytes(extension) ||
+        !isValidBubbleProfileData(extension, bytes)) return false;
+    const std::filesystem::path directory = bubbleProfileDirectory();
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) return false;
+    savedPath = bubbleProfilePath(owner, extension);
+    std::filesystem::path temporary = savedPath;
+    temporary += L".tmp";
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output || !output.write(reinterpret_cast<const char*>(bytes.data()),
+                                     static_cast<std::streamsize>(bytes.size()))) {
+            output.close();
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
+    }
+    if (!MoveFileExW(temporary.c_str(), savedPath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(temporary, error);
+        return false;
+    }
+    for (const char* oldExtension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+        if (extension == oldExtension) continue;
+        std::filesystem::remove(bubbleProfilePath(owner, oldExtension), error);
+        error.clear();
+    }
+    return true;
+}
+
+static std::filesystem::path findBubbleFfmpegExecutable() {
+    const std::filesystem::path executableDirectory(getExeDirW());
+    std::error_code error;
+    const auto directPath = executableDirectory / L"ffmpeg.exe";
+    if (std::filesystem::is_regular_file(directPath, error) && !error) return directPath;
+
+    error.clear();
+    std::filesystem::directory_iterator current(executableDirectory, error);
+    const std::filesystem::directory_iterator end;
+    while (!error && current != end) {
+        const auto directoryName = current->path().filename().wstring();
+        if (directoryName.rfind(L"ffmpeg-", 0) == 0) {
+            const auto candidate = current->path() / L"bin" / L"ffmpeg.exe";
+            std::error_code candidateError;
+            if (std::filesystem::is_regular_file(candidate, candidateError) &&
+                !candidateError) return candidate;
+        }
+        current.increment(error);
+    }
+
+    wchar_t searchPath[MAX_PATH]{};
+    const DWORD pathLength = SearchPathW(
+        nullptr, L"ffmpeg.exe", nullptr, MAX_PATH, searchPath, nullptr);
+    if (pathLength > 0 && pathLength < MAX_PATH) return searchPath;
+    return {};
+}
+
+static std::wstring quoteProcessArgument(const std::wstring& argument) {
+    std::wstring quoted = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t character : argument) {
+        if (character == L'\\') {
+            ++backslashes;
+        } else if (character == L'"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted.push_back(character);
+            backslashes = 0;
+        } else {
+            quoted.append(backslashes, L'\\');
+            backslashes = 0;
+            quoted.push_back(character);
+        }
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
+static bool compressBubbleProfileVideo(
+    const std::string& inputExtension,
+    const std::vector<unsigned char>& inputBytes,
+    std::vector<unsigned char>& outputBytes,
+    std::string& failureReason) {
+    const auto ffmpegPath = findBubbleFfmpegExecutable();
+    if (ffmpegPath.empty()) {
+        failureReason = "找不到 FFmpeg；请将 FFmpeg 放在程序目录或加入 PATH";
+        return false;
+    }
+
+    std::error_code error;
+    const auto temporaryDirectory = std::filesystem::temp_directory_path(error);
+    if (error) {
+        failureReason = "无法访问临时目录";
+        return false;
+    }
+    static std::atomic<uint64_t> sequence{0};
+    const std::string stem = "LANChat-bubble-" +
+        std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(currentTimestampMillis()) + "-" +
+        std::to_string(sequence.fetch_add(1));
+    const auto inputPath = temporaryDirectory / (stem + "." + inputExtension);
+    const auto outputPath = temporaryDirectory / (stem + "-compressed.mp4");
+    const auto cleanup = [&inputPath, &outputPath]() {
+        std::error_code ignored;
+        std::filesystem::remove(inputPath, ignored);
+        std::filesystem::remove(outputPath, ignored);
+    };
+    {
+        std::ofstream input(inputPath, std::ios::binary | std::ios::trunc);
+        if (!input || !input.write(reinterpret_cast<const char*>(inputBytes.data()),
+                                   static_cast<std::streamsize>(inputBytes.size()))) {
+            failureReason = "无法写入视频临时文件";
+            cleanup();
+            return false;
+        }
+    }
+
+    for (const int videoBitrate : {800000, 550000, 350000}) {
+        std::filesystem::remove(outputPath, error);
+        error.clear();
+        std::wstring commandLine = quoteProcessArgument(ffmpegPath.wstring()) +
+            L" -hide_banner -loglevel error -nostdin -y -i " +
+            quoteProcessArgument(inputPath.wstring()) +
+            L" -map 0:v:0 -an -t 60 -vf " +
+            quoteProcessArgument(
+                L"scale=720:720:force_original_aspect_ratio=decrease:"
+                L"force_divisible_by=2,fps=24") +
+            L" -c:v libx264 -preset ultrafast -tune fastdecode"
+            L" -profile:v baseline -level 3.1 -b:v " +
+            std::to_wstring(videoBitrate) + L" -maxrate " +
+            std::to_wstring(videoBitrate) + L" -bufsize " +
+            std::to_wstring(videoBitrate * 2) +
+            L" -pix_fmt yuv420p -movflags +faststart -threads 0 -f mp4 " +
+            quoteProcessArgument(outputPath.wstring());
+        std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+        mutableCommand.push_back(L'\0');
+
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(ffmpegPath.c_str(), mutableCommand.data(), nullptr, nullptr,
+                            FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                            &startup, &process)) {
+            failureReason = "启动 FFmpeg 失败（Windows " +
+                std::to_string(GetLastError()) + "）";
+            cleanup();
+            return false;
+        }
+        CloseHandle(process.hThread);
+        const DWORD waitResult = WaitForSingleObject(process.hProcess, 120000);
+        if (waitResult != WAIT_OBJECT_0) {
+            if (waitResult == WAIT_TIMEOUT) {
+                TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+                WaitForSingleObject(process.hProcess, INFINITE);
+                failureReason = "FFmpeg 压缩超时";
+            } else {
+                failureReason = "等待 FFmpeg 完成失败（Windows " +
+                    std::to_string(GetLastError()) + "）";
+            }
+            CloseHandle(process.hProcess);
+            cleanup();
+            return false;
+        }
+        DWORD exitCode = 1;
+        const bool gotExitCode = GetExitCodeProcess(process.hProcess, &exitCode) != FALSE;
+        CloseHandle(process.hProcess);
+        if (!gotExitCode || exitCode != 0) {
+            failureReason = "FFmpeg 无法解码或压缩此视频";
+            cleanup();
+            return false;
+        }
+
+        const uintmax_t outputSize = std::filesystem::file_size(outputPath, error);
+        if (error || outputSize == 0) {
+            failureReason = "FFmpeg 未生成有效视频";
+            cleanup();
+            return false;
+        }
+        if (outputSize > BUBBLE_PROFILE_VIDEO_OUTPUT_MAX_BYTES) continue;
+
+        outputBytes.resize(static_cast<size_t>(outputSize));
+        std::ifstream output(outputPath, std::ios::binary);
+        if (!output || !output.read(reinterpret_cast<char*>(outputBytes.data()),
+                                    static_cast<std::streamsize>(outputBytes.size())) ||
+            !isValidBubbleProfileData("mp4", outputBytes)) {
+            outputBytes.clear();
+            failureReason = "FFmpeg 输出的视频无效";
+            cleanup();
+            return false;
+        }
+        cleanup();
+        return true;
+    }
+    failureReason = "视频压缩后仍超过 8 MB";
+    cleanup();
+    return false;
+}
+
+static std::string bubbleProfileTransferId() {
+    return std::to_string(currentTimestampMillis()) + "-" +
+        std::to_string(g_bubbleTransferSequence.fetch_add(1));
+}
+
+static void sendBubbleProfileToPeer(const std::string& ip) {
+    if (ip.empty() || isPeerBlocked(ip) || !hasConnectedPeer(ip)) return;
+    std::lock_guard<std::mutex> sendLock(g_bubbleSendMutex);
+    std::string extension;
+    std::vector<unsigned char> bytes;
+    const auto loadProfile = [&](const std::filesystem::path& path, const char* candidate) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error) || error) return false;
+        const uintmax_t size = std::filesystem::file_size(path, error);
+        if (error || size == 0 || size > bubbleProfileMaximumBytes(candidate)) return false;
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        bytes.resize(static_cast<size_t>(size));
+        if (!input.read(reinterpret_cast<char*>(bytes.data()),
+                        static_cast<std::streamsize>(bytes.size())) ||
+            !isValidBubbleProfileData(candidate, bytes)) {
+            bytes.clear();
+            return false;
+        }
+        extension = candidate;
+        return true;
+    };
+    for (const char* candidate : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+        if (loadProfile(bubbleProfilePath("self", candidate), candidate)) break;
+    }
+    if (bytes.empty()) {
+        const auto legacyDirectory = std::filesystem::path(getExeDirW()) /
+            L"webview_data" / L"chat-background";
+        for (const char* candidate : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
+            if (loadProfile(legacyDirectory / (L"background." + utf8ToWide(candidate)), candidate))
+                break;
+        }
+    }
+
+    if (bytes.empty()) {
+        const std::string payload = "{\"version\":\"" + std::string(LANCHAT_VERSION) +
+            "\",\"action\":\"clear\"}";
+        sendEncryptedToIp(ip, 0x15, payload);
+        return;
+    }
+
+    const std::string transferId = bubbleProfileTransferId();
+    const size_t chunkCount =
+        (bytes.size() + BUBBLE_PROFILE_CHUNK_BYTES - 1) / BUBBLE_PROFILE_CHUNK_BYTES;
+    const std::string offer = "{\"version\":\"" + std::string(LANCHAT_VERSION) +
+        "\",\"action\":\"set\",\"transferId\":\"" + transferId +
+        "\",\"extension\":\"" + extension +
+        "\",\"fileSize\":\"" + std::to_string(bytes.size()) +
+        "\",\"chunkCount\":\"" + std::to_string(chunkCount) + "\"}";
+    if (!sendEncryptedToIp(ip, 0x15, offer)) return;
+    for (size_t index = 0; index < chunkCount; ++index) {
+        const size_t offset = index * BUBBLE_PROFILE_CHUNK_BYTES;
+        const size_t count = std::min(BUBBLE_PROFILE_CHUNK_BYTES, bytes.size() - offset);
+        const std::string data = encodeBase64(bytes.data() + offset, count);
+        const std::string chunk = "{\"transferId\":\"" + transferId +
+            "\",\"chunkIndex\":\"" + std::to_string(index) +
+            "\",\"data\":\"" + data + "\"}";
+        if (!sendEncryptedToIp(ip, 0x16, chunk)) {
+            printf("[bubble] sync to %s failed at chunk %zu\n", ip.c_str(), index);
+            fflush(stdout);
+            return;
+        }
+    }
+    printf("[bubble] shared profile with %s (%zu bytes)\n", ip.c_str(), bytes.size());
+    fflush(stdout);
+}
+
+static void broadcastBubbleProfile() {
+    std::vector<std::string> peers;
+    {
+        std::lock_guard<std::mutex> lock(g_peersMutex);
+        for (const auto& entry : g_sessions) {
+            if (entry.second && std::find(peers.begin(), peers.end(), entry.second->ip) == peers.end())
+                peers.push_back(entry.second->ip);
+        }
+    }
+    for (const auto& ip : peers) sendBubbleProfileToPeer(ip);
+}
+
+static void handleBubbleProfileOffer(
+    const std::shared_ptr<PeerSession>& session, const std::string& plain) {
+    const std::string version = getStr(plain, "version");
+    if (!incomingPeerVersionAllowed(session->ip, version)) return;
+    const std::string action = getStr(plain, "action");
+    const std::string owner = bubblePeerSlug(session->ip);
+    if (action == "clear") {
+        {
+            const std::string prefix = session->ip + "|";
+            std::lock_guard<std::mutex> lock(g_bubbleTransferMutex);
+            for (auto it = g_incomingBubbleProfiles.begin();
+                 it != g_incomingBubbleProfiles.end();) {
+                if (it->first.rfind(prefix, 0) == 0)
+                    it = g_incomingBubbleProfiles.erase(it);
+                else
+                    ++it;
+            }
+        }
+        if (!removeBubbleProfileFiles(owner)) {
+            g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"删除对方气泡样式失败\"}");
+            return;
+        }
+        g_bridge.sendToJs("{\"type\":\"bubbleProfileCleared\",\"from\":\"" +
+                          jsonEscape(session->ip) + "\"}");
+        return;
+    }
+    const std::string transferId = getStr(plain, "transferId");
+    const std::string extension = getStr(plain, "extension");
+    uint64_t fileSize = 0;
+    uint64_t chunkCount = 0;
+    if (action != "set" || !isSafeFileId(transferId) ||
+        !isBubbleProfileExtension(extension) ||
+        !parseUnsigned(getStr(plain, "fileSize"), fileSize) ||
+        !parseUnsigned(getStr(plain, "chunkCount"), chunkCount) ||
+        fileSize == 0 || fileSize > bubbleProfileMaximumBytes(extension)) return;
+    const uint64_t expectedChunks =
+        (fileSize + BUBBLE_PROFILE_CHUNK_BYTES - 1) / BUBBLE_PROFILE_CHUNK_BYTES;
+    if (chunkCount != expectedChunks || chunkCount > BUBBLE_PROFILE_MAX_CHUNKS) return;
+
+    IncomingBubbleProfile transfer;
+    transfer.extension = extension;
+    transfer.data.resize(static_cast<size_t>(fileSize));
+    transfer.receivedChunks.resize(static_cast<size_t>(chunkCount), false);
+    transfer.createdAt = std::chrono::steady_clock::now();
+    const std::string key = session->ip + "|" + transferId;
+    {
+        std::lock_guard<std::mutex> lock(g_bubbleTransferMutex);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = g_incomingBubbleProfiles.begin(); it != g_incomingBubbleProfiles.end();) {
+            if (now - it->second.createdAt > std::chrono::minutes(1))
+                it = g_incomingBubbleProfiles.erase(it);
+            else
+                ++it;
+        }
+        if (g_incomingBubbleProfiles.size() >= 8 &&
+            g_incomingBubbleProfiles.find(key) == g_incomingBubbleProfiles.end()) return;
+        g_incomingBubbleProfiles[key] = std::move(transfer);
+    }
+}
+
+static void handleBubbleProfileChunk(
+    const std::shared_ptr<PeerSession>& session, const std::string& plain) {
+    const std::string transferId = getStr(plain, "transferId");
+    uint64_t chunkIndex = 0;
+    if (!isSafeFileId(transferId) ||
+        !parseUnsigned(getStr(plain, "chunkIndex"), chunkIndex)) return;
+    std::vector<unsigned char> decoded;
+    if (!decodeBase64(getStr(plain, "data"), decoded)) return;
+    const std::string key = session->ip + "|" + transferId;
+    std::string extension;
+    std::vector<unsigned char> completed;
+    {
+        std::lock_guard<std::mutex> lock(g_bubbleTransferMutex);
+        auto transfer = g_incomingBubbleProfiles.find(key);
+        if (transfer == g_incomingBubbleProfiles.end() ||
+            chunkIndex >= transfer->second.receivedChunks.size()) return;
+        auto& current = transfer->second;
+        if (current.receivedChunks[static_cast<size_t>(chunkIndex)]) return;
+        const size_t offset = static_cast<size_t>(chunkIndex) * BUBBLE_PROFILE_CHUNK_BYTES;
+        const size_t expectedBytes = std::min(
+            BUBBLE_PROFILE_CHUNK_BYTES, current.data.size() - offset);
+        if (decoded.size() != expectedBytes) {
+            g_incomingBubbleProfiles.erase(transfer);
+            return;
+        }
+        std::copy(decoded.begin(), decoded.end(), current.data.begin() + offset);
+        current.receivedChunks[static_cast<size_t>(chunkIndex)] = true;
+        current.receivedBytes += decoded.size();
+        if (current.receivedBytes == current.data.size()) {
+            extension = current.extension;
+            completed = std::move(current.data);
+            g_incomingBubbleProfiles.erase(transfer);
+        }
+    }
+    if (completed.empty()) return;
+    std::filesystem::path savedPath;
+    if (!saveBubbleProfileFile(bubblePeerSlug(session->ip), extension, completed, savedPath)) {
+        g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"收到的聊天气泡样式无效或无法保存\"}");
+        return;
+    }
+    g_bridge.sendToJs("{\"type\":\"bubbleProfileReceived\",\"from\":\"" +
+        jsonEscape(session->ip) + "\",\"path\":\"" +
+        jsonEscape(wideToUtf8(savedPath.wstring())) + "\"}");
+}
+
+static void handleBubbleAppearance(
+    const std::shared_ptr<PeerSession>& session, const std::string& plain) {
+    if (!incomingPeerVersionAllowed(session->ip, getStr(plain, "version"))) return;
+    const std::string action = getStr(plain, "action");
+    if (action == "request") {
+        g_bridge.sendToJs("{\"type\":\"bubbleAppearanceRequest\",\"from\":\"" +
+            jsonEscape(session->ip) + "\"}");
+        return;
+    }
+    if (action != "set") return;
+    const std::string textColor = getStr(plain, "textColor");
+    const std::string luoguId = getStr(plain, "luoguId");
+    if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) return;
+    g_bridge.sendToJs("{\"type\":\"bubbleAppearanceReceived\",\"from\":\"" +
+        jsonEscape(session->ip) + "\",\"showCard\":" +
+        (getBool(plain, "showCard") ? "true" : "false") +
+        ",\"textColor\":\"" + textColor + "\",\"luoguId\":\"" + luoguId + "\"}");
+}
+
+static void sendBubbleAppearanceToPeer(
+    const std::string& ip, bool showCard,
+    const std::string& textColor, const std::string& luoguId) {
+    if (ip.empty() || isPeerBlocked(ip) || !hasConnectedPeer(ip) ||
+        !isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) return;
+    const std::string payload = "{\"version\":\"" + std::string(LANCHAT_VERSION) +
+        "\",\"action\":\"set\",\"showCard\":" + (showCard ? "true" : "false") +
+        ",\"textColor\":\"" + textColor + "\",\"luoguId\":\"" + luoguId + "\"}";
+    sendEncryptedToIp(ip, 0x17, payload);
+}
+
 static bool isSafeFileId(const std::string& fileId) {
     if (fileId.empty() || fileId.size() > 64) return false;
     return std::all_of(fileId.begin(), fileId.end(), [](unsigned char ch) {
@@ -2953,6 +3563,8 @@ static void handleSendFileChunk(const std::string& json) {
 static void readerLoop(std::shared_ptr<PeerSession> session) {
     SOCKET s = session->sock;
     std::vector<unsigned char> payload;
+    sendEncryptedToIp(session->ip, 0x17,
+        "{\"version\":\"" + std::string(LANCHAT_VERSION) + "\",\"action\":\"request\"}");
 
     while (g_running.load()) {
         uint8_t type = 0;
@@ -2966,11 +3578,22 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
             fflush(stdout);
             break;
         }
-        printf("[%s] type=0x%02x %s\n", session->ip.c_str(), type, plain.c_str());
+        if (type == 0x15 || type == 0x16 || type == 0x17) {
+            printf("[%s] type=0x%02x <bubble profile/appearance data redacted; %zu bytes>\n",
+                   session->ip.c_str(), type, plain.size());
+        } else {
+            printf("[%s] type=0x%02x %s\n", session->ip.c_str(), type, plain.c_str());
+        }
         fflush(stdout);
 
         if (isPeerBlocked(session->ip)) continue;
-        if (type == 0x13) {
+        if (type == 0x15) {
+            handleBubbleProfileOffer(session, plain);
+        } else if (type == 0x16) {
+            handleBubbleProfileChunk(session, plain);
+        } else if (type == 0x17) {
+            handleBubbleAppearance(session, plain);
+        } else if (type == 0x13) {
             const std::string name = getStr(plain, "name");
             g_bridge.sendToJs("{\"type\":\"peerBlockedNotice\",\"ip\":\"" +
                 jsonEscape(session->ip) + "\",\"name\":\"" +
@@ -3216,6 +3839,7 @@ static void registerSession(SOCKET s, const std::string& ip,
         g_sessions[s] = session;
     }
     std::thread(readerLoop, session).detach();
+    std::thread([ip] { sendBubbleProfileToPeer(ip); }).detach();
 }
 
 // ---------- 群组操作 ----------
@@ -3469,7 +4093,7 @@ static void handleJsMessage(const std::string& json) {
     if (type == "unlockApp" || type == "setAppLock" || type == "saveChatHistory" ||
         type == "sendPrivate" || type == "sendGroup" ||
         type == "sendFileOffer" || type == "sendFileChunk" ||
-        type == "respondFileOffer" || type == "saveChatBackground") {
+        type == "respondFileOffer" || type == "setBubbleProfile") {
         printf("[js->cpp] %s <redacted>\n", type.c_str());
     } else {
         printf("[js->cpp] %s\n", json.c_str());
@@ -3616,6 +4240,87 @@ static void handleJsMessage(const std::string& json) {
         pushStateToJs();
         return;
     }
+    if (type == "getLuoguProfile") {
+        const std::string id = getStr(json, "id");
+        const std::string requestId = getStr(json, "requestId");
+        if (id.empty() || !isValidLuoguId(id) || requestId.empty()) {
+            g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
+                jsonEscape(requestId) + "\",\"id\":\"" + jsonEscape(id) +
+                "\",\"success\":false,\"message\":\"洛谷用户 ID 无效\"}");
+            return;
+        }
+        std::thread([id, requestId]() {
+            std::vector<unsigned char> response;
+            DWORD statusCode = 0;
+            std::string failureReason;
+            if (!httpGet("https://www.luogu.com.cn/user/" + id, 2 * 1024 * 1024,
+                         response, statusCode, &failureReason) ||
+                statusCode != HTTP_STATUS_OK) {
+                const std::string message = failureReason.empty()
+                    ? "洛谷用户页返回 HTTP " + std::to_string(statusCode)
+                    : "洛谷用户资料请求失败：" + failureReason;
+                g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
+                    jsonEscape(requestId) + "\",\"id\":\"" + id +
+                    "\",\"success\":false,\"message\":\"" +
+                    jsonEscape(message) + "\"}");
+                return;
+            }
+            const std::string page(response.begin(), response.end());
+            const size_t contextId = page.find("id=\"lentille-context\"");
+            const size_t contextStart = contextId == std::string::npos
+                ? std::string::npos : page.find('>', contextId);
+            const size_t contextEnd = contextStart == std::string::npos
+                ? std::string::npos : page.find("</script>", contextStart + 1);
+            if (contextStart == std::string::npos || contextEnd == std::string::npos) {
+                g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
+                    jsonEscape(requestId) + "\",\"id\":\"" + id +
+                    "\",\"success\":false,\"message\":\"洛谷用户页格式无法识别\"}");
+                return;
+            }
+            const std::string context = page.substr(
+                contextStart + 1, contextEnd - contextStart - 1);
+            const std::string data = getJsonObject(context, "data");
+            const std::string user = getJsonObject(data, "user");
+            const std::string name = getStr(user, "name");
+            if (name.empty()) {
+                g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
+                    jsonEscape(requestId) + "\",\"id\":\"" + id +
+                    "\",\"success\":false,\"message\":\"洛谷用户资料中没有可用用户名\"}");
+                return;
+            }
+            g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
+                jsonEscape(requestId) + "\",\"id\":\"" + id +
+                "\",\"success\":true,\"name\":\"" + jsonEscape(name) + "\"}");
+        }).detach();
+        return;
+    }
+    if (type == "setBubbleAppearance" || type == "sendBubbleAppearance") {
+        const bool showCard = getBool(json, "showCard");
+        const std::string textColor = getStr(json, "textColor");
+        const std::string luoguId = getStr(json, "luoguId");
+        if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) {
+            g_bridge.sendToJs("{\"type\":\"bubbleAppearanceFailed\"}");
+            return;
+        }
+        if (type == "sendBubbleAppearance") {
+            sendBubbleAppearanceToPeer(getStr(json, "to"), showCard, textColor, luoguId);
+        } else {
+            std::vector<std::string> peers;
+            {
+                std::lock_guard<std::mutex> lock(g_peersMutex);
+                for (const auto& entry : g_sessions) {
+                    if (entry.second &&
+                        std::find(peers.begin(), peers.end(), entry.second->ip) == peers.end()) {
+                        peers.push_back(entry.second->ip);
+                    }
+                }
+            }
+            for (const auto& ip : peers) {
+                sendBubbleAppearanceToPeer(ip, showCard, textColor, luoguId);
+            }
+        }
+        return;
+    }
     if (type == "setPeerBlocked") {
         const std::string ip = getStr(json, "ip");
         const bool blocked = getBool(json, "blocked");
@@ -3709,100 +4414,55 @@ static void handleJsMessage(const std::string& json) {
         queueDesktopNotification("测试通知", "桌面通知工作正常。", "", true);
         return;
     }
-    if (type == "saveChatBackground") {
+    if (type == "setBubbleProfile") {
         const std::string extension = getStr(json, "extension");
-        const std::string encoded = getStr(json, "data");
-        if (encoded.empty() || encoded.size() > 45 * 1024 * 1024) {
-            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"背景文件无效或超过 32 MB\"}");
+        std::string encodedData = getStr(json, "data");
+        const size_t maximumInputBytes = bubbleProfileInputMaximumBytes(extension);
+        const size_t maximumEncodedSize = ((maximumInputBytes + 2) / 3) * 4;
+        if (!isBubbleProfileExtension(extension) || encodedData.empty() ||
+            encodedData.size() > maximumEncodedSize) {
+            g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"气泡文件无效或超过大小限制\"}");
             return;
         }
-        std::vector<unsigned char> bytes;
-        if (!decodeBase64(encoded, bytes) || bytes.empty() ||
-            bytes.size() > 32u * 1024u * 1024u) {
-            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"背景文件无效或超过 32 MB\"}");
-            return;
-        }
-        const auto startsWith = [&bytes](std::initializer_list<unsigned char> signature) {
-            return bytes.size() >= signature.size() &&
-                std::equal(signature.begin(), signature.end(), bytes.begin());
-        };
-        bool valid = false;
-        if (extension == "png") {
-            valid = startsWith({0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a});
-        } else if (extension == "jpg") {
-            valid = startsWith({0xff, 0xd8, 0xff});
-        } else if (extension == "webp") {
-            valid = bytes.size() >= 12 && startsWith({'R', 'I', 'F', 'F'}) &&
-                std::equal(bytes.begin() + 8, bytes.begin() + 12, "WEBP");
-        } else if (extension == "gif") {
-            valid = startsWith({'G', 'I', 'F', '8'}) &&
-                bytes.size() >= 6 && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a';
-        } else if (extension == "bmp") {
-            valid = startsWith({'B', 'M'});
-        } else if (extension == "mp4") {
-            valid = bytes.size() >= 12 && std::equal(bytes.begin() + 4, bytes.begin() + 8, "ftyp");
-        } else if (extension == "avif") {
-            const bool hasAvifHeader = bytes.size() >= 12 &&
-                std::equal(bytes.begin() + 4, bytes.begin() + 8, "ftyp");
-            valid = hasAvifHeader &&
-                (std::equal(bytes.begin() + 8, bytes.begin() + 12, "avif") ||
-                 std::equal(bytes.begin() + 8, bytes.begin() + 12, "avis") ||
-                 std::equal(bytes.begin() + 8, bytes.begin() + 12, "mif1"));
-        } else if (extension == "webm") {
-            valid = startsWith({0x1a, 0x45, 0xdf, 0xa3});
-        }
-        if (!valid) {
-            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"背景文件格式与扩展名不匹配\"}");
-            return;
-        }
-        const std::filesystem::path directory =
-            std::filesystem::path(getExeDirW()) / L"webview_data" / L"chat-background";
-        std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        if (error) {
-            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"无法创建背景文件目录\"}");
-            return;
-        }
-        const std::filesystem::path target = directory / (L"background." + utf8ToWide(extension));
-        std::filesystem::path temporary = target;
-        temporary += L".tmp";
-        {
-            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            if (!output || !output.write(reinterpret_cast<const char*>(bytes.data()),
-                                         static_cast<std::streamsize>(bytes.size()))) {
-                output.close();
-                std::filesystem::remove(temporary, error);
-                g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"写入背景文件失败\"}");
+        std::thread([extension, encoded = std::move(encodedData)]() mutable {
+            std::vector<unsigned char> bytes;
+            if (!decodeBase64(encoded, bytes) || bytes.empty() ||
+                bytes.size() > bubbleProfileInputMaximumBytes(extension) ||
+                !isValidBubbleProfileData(extension, bytes)) {
+                g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"气泡文件无效或超过大小限制\"}");
                 return;
             }
-        }
-        if (!MoveFileExW(temporary.c_str(), target.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            std::filesystem::remove(temporary, error);
-            g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"保存背景文件失败\"}");
-            return;
-        }
-        for (const auto* oldExtension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
-            if (extension == oldExtension) continue;
-            std::filesystem::remove(directory / (L"background." + utf8ToWide(oldExtension)), error);
-            error.clear();
-        }
-        g_bridge.sendToJs("{\"type\":\"chatBackgroundSaved\",\"path\":\"" +
-                          jsonEscape(wideToUtf8(target.wstring())) + "\"}");
+            std::string outputExtension = extension;
+            if (extension == "mp4" || extension == "webm") {
+                std::vector<unsigned char> compressedBytes;
+                std::string failureReason;
+                if (!compressBubbleProfileVideo(
+                        extension, bytes, compressedBytes, failureReason)) {
+                    g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"" +
+                        jsonEscape(failureReason) + "\"}");
+                    return;
+                }
+                bytes = std::move(compressedBytes);
+                outputExtension = "mp4";
+            }
+            std::filesystem::path savedPath;
+            if (!saveBubbleProfileFile("self", outputExtension, bytes, savedPath)) {
+                g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"无法保存聊天气泡样式\"}");
+                return;
+            }
+            g_bridge.sendToJs("{\"type\":\"bubbleProfileSaved\",\"path\":\"" +
+                              jsonEscape(wideToUtf8(savedPath.wstring())) + "\"}");
+            std::thread(broadcastBubbleProfile).detach();
+        }).detach();
         return;
     }
-    if (type == "clearChatBackground") {
-        const std::filesystem::path directory =
-            std::filesystem::path(getExeDirW()) / L"webview_data" / L"chat-background";
-        std::error_code error;
-        for (const auto* extension : {"png", "jpg", "webp", "gif", "bmp", "avif", "mp4", "webm"}) {
-            std::filesystem::remove(directory / (L"background." + utf8ToWide(extension)), error);
-            if (error) {
-                g_bridge.sendToJs("{\"type\":\"chatBackgroundFailed\",\"message\":\"删除聊天背景文件失败\"}");
-                return;
-            }
+    if (type == "clearBubbleProfile") {
+        if (!removeBubbleProfileFiles("self") || !removeLegacyBubbleFiles()) {
+            g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"清除聊天气泡样式失败\"}");
+            return;
         }
-        g_bridge.sendToJs("{\"type\":\"chatBackgroundCleared\"}");
+        g_bridge.sendToJs("{\"type\":\"bubbleProfileCleared\"}");
+        std::thread(broadcastBubbleProfile).detach();
         return;
     }
     if (type == "manageGroup") {
