@@ -134,11 +134,49 @@ function createLuoguAvatar(value, className, label) {
   image.addEventListener("error", () => image.remove(), { once: true });
   return image;
 }
+// Luogu renders this exact Font Awesome duotone badge-check icon on profile pages.
+const luoguAwardSecondaryPath = "M0 256C0 292.8 20.7 324.8 51.1 340.9 41 373.8 49 411 75 437s63.3 34 96.1 23.9C187.2 491.3 219.2 512 256 512s68.8-20.7 84.9-51.1C373.8 471 411 463 437 437s34-63.3 23.9-96.1C491.3 324.8 512 292.8 512 256s-20.7-68.8-51.1-84.9C471 138.2 463 101 437 75s-63.3-34-96.1-23.9C324.8 20.7 292.8 0 256 0s-68.8 20.7-84.9 51.1C138.2 41 101 49 75 75s-34 63.3-23.9 96.1C20.7 187.2 0 219.2 0 256zm152.3 41.6c-9.2-9.5-9-24.7 .6-33.9 9.5-9.2 24.7-8.9 33.9 .6l35.8 37 106.1-145.8c7.8-10.7 22.8-13.1 33.5-5.3 10.7 7.8 13.1 22.8 5.3 33.5L244.7 352.7c-4.2 5.7-10.7 9.4-17.8 9.8-7.1 .5-14-2.2-18.9-7.3l-55.7-57.6z";
+const luoguAwardPrimaryPath = "M328.7 155.5c7.8-10.7 22.8-13.1 33.5-5.3 10.7 7.8 13.1 22.8 5.3 33.5L244.7 352.7c-4.2 5.7-10.7 9.4-17.8 9.8-7.1 .5-14-2.2-18.9-7.3l-55.7-57.6c-9.2-9.5-9-24.7 .6-33.9 9.5-9.2 24.7-8.9 33.9 .6l35.8 37 106.1-145.8z";
+function requestLuoguAwardInfo(id) {
+  if (!validLuoguId(id) || requestedLuoguAwardInfo.has(id) ||
+      luoguAwardInfoById[id]) return;
+  requestedLuoguAwardInfo.add(id);
+  post({ type: "getLuoguAwardInfo", id });
+}
+function luoguAwardBadgeMarkup(ip) {
+  const luoguId = luoguIdForPeer(ip);
+  const award = luoguAwardInfoById[luoguId];
+  if (!award?.hasAwards) return "";
+  const level = Math.max(0, Math.min(100, Number(award.ccfLevel) || 0));
+  const color = level >= 8 ? "gold" : level >= 6 ? "blue" : level >= 3 ? "green" : "muted";
+  const label = `洛谷奖项认证 · CCF 等级 ${level}`;
+  return `<svg class="svg-inline--fa fa-badge-check fa-duotone luogu-award-badge luogu-award-${color}" data-prefix="fad" data-icon="badge-check" viewBox="0 0 512 512" role="img" aria-label="${label}" title="${label}"><path class="fa-secondary" d="${luoguAwardSecondaryPath}"></path><path class="fa-primary" d="${luoguAwardPrimaryPath}"></path></svg>`;
+}
+function peerDisplayMarkup(ip, name = peerName(ip)) {
+  return `<span class="peer-display-name">${escapeHtml(name)}</span>${luoguAwardBadgeMarkup(ip)}`;
+}
 localStorage.removeItem("lanchat.luoguId");
 localStorage.removeItem("lanchat.luoguName");
 let ownLuoguId = localStorage.getItem("lanchat.cpoauthLuoguId") || "";
 if (!validLuoguId(ownLuoguId)) ownLuoguId = "";
 let ownLuoguName = localStorage.getItem("lanchat.cpoauthLuoguName") || "";
+let ownBio = localStorage.getItem("lanchat.profileBio") || "";
+if ([...ownBio].length > 60) ownBio = [...ownBio].slice(0, 60).join("");
+let luoguAwardInfoById = {};
+try {
+  const savedAwardInfo = JSON.parse(localStorage.getItem("lanchat.luoguAwardInfo") || "{}");
+  if (savedAwardInfo && typeof savedAwardInfo === "object" && !Array.isArray(savedAwardInfo)) {
+    for (const [id, info] of Object.entries(savedAwardInfo)) {
+      if (!validLuoguId(id) || !info || typeof info !== "object") continue;
+      const ccfLevel = Number(info.ccfLevel);
+      if (!Number.isInteger(ccfLevel) || ccfLevel < 0 || ccfLevel > 100) continue;
+      luoguAwardInfoById[id] = { ccfLevel, hasAwards: info.hasAwards === true };
+    }
+  }
+} catch (error) {
+  console.error("Could not restore Luogu award information:", error);
+}
+const requestedLuoguAwardInfo = new Set();
 const ownBubbleAppearance = { showCard: true, textColor: "#ffffff" };
 let settingsBubbleAppearanceOriginal = { ...ownBubbleAppearance };
 let remoteBubbleAppearances = {};
@@ -413,6 +451,35 @@ function renderMarkdown(value) {
   }
   return fragment;
 }
+function updateKatexOverflow(root) {
+  for (const display of root.querySelectorAll(".markdown-body .katex-display")) {
+    display.classList.toggle("katex-overflow", display.scrollWidth > display.clientWidth + 1);
+  }
+  for (const formula of root.querySelectorAll(".markdown-body .katex")) {
+    if (formula.parentElement?.classList.contains("katex-display")) continue;
+    formula.classList.toggle("katex-overflow", formula.scrollWidth > formula.clientWidth + 1);
+  }
+}
+let katexOverflowResizeFrame = 0;
+window.addEventListener("resize", () => {
+  if (katexOverflowResizeFrame) return;
+  katexOverflowResizeFrame = requestAnimationFrame(() => {
+    katexOverflowResizeFrame = 0;
+    updateKatexOverflow($("messages"));
+  });
+});
+$("messages").addEventListener("click", event => {
+  const link = event.target.closest?.(".markdown-body a[href]");
+  if (!link || !$("messages").contains(link)) return;
+  const url = new URL(link.href);
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+  event.preventDefault();
+  if (wv) {
+    post({ type: "openExternalUrl", url: url.href });
+  } else {
+    window.open(url.href, "_blank", "noopener,noreferrer");
+  }
+});
 function renderedMessageCharacterCount(value) {
   const fragment = renderMarkdown(value);
   const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
@@ -518,6 +585,133 @@ function colorContrast(first, second) {
 const bubbleStyleCache = new Map();
 const BUBBLE_LONG_HEIGHT = 180;
 const bubbleMediaStates = new WeakMap();
+const bubbleMediaObjectUrls = new WeakMap();
+const bubbleMediaWorkerRequests = new Map();
+let bubbleMediaWorkerRequestId = 0;
+let bubbleMediaWorker = null;
+function initializeBubbleMediaWorker() {
+  if (typeof Worker !== "function" || typeof OffscreenCanvas !== "function" ||
+      typeof createImageBitmap !== "function") return null;
+  const source = `
+    const luminance = color => {
+      const linear = color.map(channel => {
+        const value = channel / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    };
+    const contrast = (first, second) => {
+      const a = luminance(first);
+      const b = luminance(second);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    };
+    self.onmessage = async event => {
+      const { requestId, bitmap, baseColor, darkTheme, freeze } = event.data;
+      try {
+        const sampleCanvas = new OffscreenCanvas(16, 16);
+        const sampleContext = sampleCanvas.getContext("2d", { willReadFrequently: true });
+        if (!sampleContext) throw new Error("Could not create bubble sampling context");
+        sampleContext.fillStyle = baseColor;
+        sampleContext.fillRect(0, 0, 16, 16);
+        sampleContext.drawImage(bitmap, 0, 0, 16, 16);
+        const pixels = sampleContext.getImageData(0, 0, 16, 16).data;
+        const average = [0, 0, 0];
+        let minimumContrast = Number.POSITIVE_INFINITY;
+        for (let index = 0; index < pixels.length; index += 4) {
+          const color = [pixels[index], pixels[index + 1], pixels[index + 2]];
+          average[0] += color[0];
+          average[1] += color[1];
+          average[2] += color[2];
+        }
+        const averageColor = average.map(channel => Math.round(channel / 256));
+        const inverse = averageColor.map(channel => 255 - channel);
+        for (let index = 0; index < pixels.length; index += 4) {
+          minimumContrast = Math.min(minimumContrast, contrast(inverse, [
+            pixels[index], pixels[index + 1], pixels[index + 2]
+          ]));
+        }
+        const imageIsDark = luminance(averageColor) < 0.5;
+        const needsPlate = minimumContrast < 4.5;
+        const result = {
+          style: {
+            text: needsPlate
+              ? darkTheme ? "#ffffff" : imageIsDark ? "#000000" : "#ffffff"
+              : "rgb(" + inverse.join(" ") + ")",
+            plate: darkTheme
+              ? "rgba(0, 0, 0, .58)"
+              : imageIsDark ? "rgba(255, 255, 255, .58)" : "rgba(0, 0, 0, .58)",
+            needsPlate
+          }
+        };
+        if (freeze) {
+          const scale = Math.min(1, 720 / Math.max(bitmap.width, bitmap.height));
+          const canvas = new OffscreenCanvas(
+            Math.max(1, Math.round(bitmap.width * scale)),
+            Math.max(1, Math.round(bitmap.height * scale))
+          );
+          const context = canvas.getContext("2d");
+          if (!context) throw new Error("Could not create bubble image context");
+          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          result.frozenImage = await canvas.convertToBlob({ type: "image/png" });
+        }
+        self.postMessage({ requestId, result });
+      } catch (error) {
+        self.postMessage({
+          requestId,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      } finally {
+        bitmap.close();
+      }
+    };
+  `;
+  try {
+    const workerUrl = URL.createObjectURL(
+      new Blob([source], { type: "text/javascript" })
+    );
+    const worker = new Worker(workerUrl);
+    window.addEventListener("pagehide", () => {
+      worker.terminate();
+      URL.revokeObjectURL(workerUrl);
+    }, { once: true });
+    worker.onmessage = event => {
+      const pending = bubbleMediaWorkerRequests.get(event.data.requestId);
+      if (!pending) return;
+      bubbleMediaWorkerRequests.delete(event.data.requestId);
+      if (event.data.error) pending.reject(new Error(event.data.error));
+      else pending.resolve(event.data.result);
+    };
+    worker.onerror = event => {
+      console.error("Chat bubble worker failed:", event.message);
+      for (const pending of bubbleMediaWorkerRequests.values()) {
+        pending.reject(new Error(event.message || "Chat bubble worker failed"));
+      }
+      bubbleMediaWorkerRequests.clear();
+      worker.terminate();
+      bubbleMediaWorker = null;
+    };
+    return worker;
+  } catch (error) {
+    console.warn("Could not start the chat bubble worker:", error);
+    return null;
+  }
+}
+bubbleMediaWorker = initializeBubbleMediaWorker();
+function processBubbleMediaInWorker(bitmap, options) {
+  if (!bubbleMediaWorker) {
+    return Promise.reject(new Error("Chat bubble worker is unavailable"));
+  }
+  const requestId = ++bubbleMediaWorkerRequestId;
+  return new Promise((resolve, reject) => {
+    bubbleMediaWorkerRequests.set(requestId, { resolve, reject });
+    try {
+      bubbleMediaWorker.postMessage({ requestId, bitmap, ...options }, [bitmap]);
+    } catch (error) {
+      bubbleMediaWorkerRequests.delete(requestId);
+      reject(error);
+    }
+  });
+}
 const bubbleMediaResizeObserver = new ResizeObserver(entries => {
   for (const entry of entries) {
     const message = entry.target;
@@ -529,6 +723,43 @@ const bubbleMediaResizeObserver = new ResizeObserver(entries => {
     void setBubbleMediaSegments(message, isLong);
   }
 });
+const bubbleMediaVisibilityObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const message = entry.target;
+    const state = bubbleMediaStates.get(message);
+    if (!state || !message.isConnected) {
+      bubbleMediaVisibilityObserver.unobserve(message);
+      continue;
+    }
+    state.isVisible = entry.isIntersecting;
+    const layer = message.querySelector(".bubble-media");
+    if (!state.isVisible) {
+      for (const video of layer?.querySelectorAll("video") || []) video.pause();
+      continue;
+    }
+    if (!state.started) {
+      state.started = true;
+      const source = state.source;
+      source.src = source.dataset.bubbleSrc;
+      delete source.dataset.bubbleSrc;
+      if (source instanceof HTMLVideoElement) source.load();
+      continue;
+    }
+    if (state.loaded && !state.processing) {
+      void setBubbleMediaSegments(message,
+        message.getBoundingClientRect().height >= BUBBLE_LONG_HEIGHT);
+    }
+    if (state.loaded && state.source instanceof HTMLVideoElement &&
+        isBubbleVideoAnimated(message)) {
+      for (const video of layer?.querySelectorAll("video") || [state.source]) {
+        if (video.readyState >= 2) {
+          video.play().catch(error =>
+            console.warn("Could not resume a visible chat bubble video:", error));
+        }
+      }
+    }
+  }
+}, { threshold: 0 });
 function bubblePathForMessage(message) {
   return message.me ? ownBubblePath : remoteBubblePaths[message.from] || "";
 }
@@ -573,15 +804,17 @@ function bubbleAppearancePayload() {
     textColor: ownBubbleAppearance.textColor,
     luoguId: ownLuoguId,
     cpoauthVerified: Boolean(ownLuoguId),
+    bio: ownBio,
   };
 }
 function saveOwnBubbleAppearance() {
   localStorage.setItem("lanchat.ownBubbleAppearance", JSON.stringify(ownBubbleAppearance));
   localStorage.setItem("lanchat.cpoauthLuoguId", ownLuoguId);
+  localStorage.setItem("lanchat.profileBio", ownBio);
   post(bubbleAppearancePayload());
   applyBubbleAppearances();
 }
-function sampleBubbleBackground(message, media, path) {
+function sampleBubbleBackgroundOnMain(message, media, path) {
   if ((media instanceof HTMLVideoElement && media.readyState < 2) ||
       (media instanceof HTMLImageElement && !media.complete)) return;
   try {
@@ -629,6 +862,86 @@ function sampleBubbleBackground(message, media, path) {
       plate: isDarkTheme() ? "rgba(0, 0, 0, .58)" : "rgba(255, 255, 255, .58)",
       needsPlate: true,
     });
+  }
+}
+function freezeBubbleImageOnMain(message, media) {
+  try {
+    const scale = Math.min(1, 720 / Math.max(media.naturalWidth, media.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(media.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(media.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Canvas 2D context is unavailable");
+    context.drawImage(media, 0, 0, canvas.width, canvas.height);
+    replaceBubbleImageWithFrozenFrame(message, media, canvas.toDataURL("image/png"));
+  } catch (error) {
+    console.warn("Could not freeze an older animated chat bubble:", error);
+  }
+}
+function replaceBubbleImageWithFrozenFrame(message, media, source) {
+  if (!media.isConnected || !message.isConnected) return;
+  const frozenImage = document.createElement("img");
+  frozenImage.className = "bubble-media-full";
+  frozenImage.alt = "";
+  frozenImage.draggable = false;
+  if (source instanceof Blob) {
+    const previousUrl = bubbleMediaObjectUrls.get(message);
+    if (previousUrl) URL.revokeObjectURL(previousUrl);
+    const objectUrl = URL.createObjectURL(source);
+    bubbleMediaObjectUrls.set(message, objectUrl);
+    frozenImage.src = objectUrl;
+  } else {
+    frozenImage.src = source;
+  }
+  media.replaceWith(frozenImage);
+  const state = bubbleMediaStates.get(message);
+  if (state?.source === media) state.source = frozenImage;
+}
+async function sampleBubbleBackground(message, media, path, freeze = false) {
+  if ((media instanceof HTMLVideoElement && media.readyState < 2) ||
+      (media instanceof HTMLImageElement && !media.complete)) return;
+  const state = bubbleMediaStates.get(message);
+  if (state?.processing) return;
+  if (state) state.processing = true;
+  try {
+    if (!bubbleMediaWorker || typeof createImageBitmap !== "function") {
+      sampleBubbleBackgroundOnMain(message, media, path);
+      if (freeze && media instanceof HTMLImageElement) {
+        freezeBubbleImageOnMain(message, media);
+      }
+      return;
+    }
+    const token = message.classList.contains("me")
+      ? "--md-sys-color-primary" : "--md-sys-color-surface-container-high";
+    const bitmap = await createImageBitmap(media);
+    const result = await processBubbleMediaInWorker(bitmap, {
+      baseColor: getComputedStyle(document.documentElement)
+        .getPropertyValue(token).trim(),
+      darkTheme: isDarkTheme(),
+      freeze,
+    });
+    if (!message.isConnected || message.dataset.bubblePath !== path) return;
+    applyBubbleStyle(path, result.style);
+    if (result.frozenImage) {
+      replaceBubbleImageWithFrozenFrame(message, media, result.frozenImage);
+    }
+  } catch (error) {
+    console.warn("Could not process shared chat bubble in a worker; using main thread fallback:", error);
+    if (message.isConnected && message.dataset.bubblePath === path) {
+      sampleBubbleBackgroundOnMain(message, media, path);
+      if (freeze && media instanceof HTMLImageElement) {
+        freezeBubbleImageOnMain(message, media);
+      }
+    }
+  } finally {
+    if (state) {
+      state.processing = false;
+      state.loaded = true;
+      if (state.isVisible && message.isConnected) {
+        void setBubbleMediaSegments(message,
+          message.getBoundingClientRect().height >= BUBBLE_LONG_HEIGHT);
+      }
+    }
   }
 }
 function waitForBubbleMedia(media) {
@@ -700,15 +1013,8 @@ function createBubbleMediaSegment(name) {
 async function setBubbleMediaSegments(message, isLong) {
   const layer = message.querySelector(".bubble-media");
   if (!layer) return;
-  let state = bubbleMediaStates.get(message);
-  if (!state) {
-    state = {
-      generation: 0,
-      loading: false,
-      source: layer.querySelector(".bubble-media-full"),
-    };
-    bubbleMediaStates.set(message, state);
-  }
+  const state = bubbleMediaStates.get(message);
+  if (!state || !state.isVisible || !state.loaded || state.processing) return;
   const source = state.source;
   if (!source) return;
   if (source instanceof HTMLVideoElement && !isBubbleVideoAnimated(message)) return;
@@ -760,7 +1066,7 @@ async function setBubbleMediaSegments(message, isLong) {
   layer.append(head, tail);
   try {
     await waitForBubbleMedia(tailMedia);
-    if (state.generation !== generation || !message.isConnected ||
+    if (state.generation !== generation || !state.isVisible || !message.isConnected ||
         message.getBoundingClientRect().height < BUBBLE_LONG_HEIGHT) {
       head.remove();
       tail.remove();
@@ -813,16 +1119,28 @@ function addBubbleMedia(message, path, animateMedia = true) {
   const media = ["mp4", "webm"].includes(extension)
     ? document.createElement("video") : document.createElement("img");
   media.className = "bubble-media-full";
-  bubbleMediaStates.set(message, { generation: 0, loading: false, source: media });
+  media.dataset.bubbleSrc = url;
+  const mediaState = {
+    generation: 0,
+    loading: false,
+    source: media,
+    started: false,
+    loaded: false,
+    isVisible: false,
+    processing: false,
+  };
+  bubbleMediaStates.set(message, mediaState);
   if (media instanceof HTMLVideoElement) {
     media.muted = true;
     media.loop = false;
     media.playsInline = true;
+    media.preload = "none";
     media.onloadedmetadata = () => {
       if (!Number.isFinite(media.duration) || media.duration <= 0 ||
           media.duration > MAX_BUBBLE_VIDEO_DURATION_SECONDS) {
         console.error("Shared chat bubble video has invalid or excessive duration:", path);
         mediaLayer.remove();
+        bubbleMediaVisibilityObserver.unobserve(message);
         bubbleMediaResizeObserver.unobserve(message);
         message.classList.remove("has-bubble-media", "bubble-needs-plate", "bubble-long");
         delete message.dataset.bubblePath;
@@ -849,40 +1167,22 @@ function addBubbleMedia(message, path, animateMedia = true) {
     media.alt = "";
     media.draggable = false;
     media.onload = () => {
-      sampleBubbleBackground(message, media, path);
-      if (animateMedia || !isPotentiallyAnimatedBubbleImage(path)) return;
-      try {
-        const scale = Math.min(1, 720 / Math.max(media.naturalWidth, media.naturalHeight));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(media.naturalWidth * scale));
-        canvas.height = Math.max(1, Math.round(media.naturalHeight * scale));
-        const context = canvas.getContext("2d");
-        if (!context) throw new Error("Canvas 2D context is unavailable");
-        context.drawImage(media, 0, 0, canvas.width, canvas.height);
-        const frozenImage = document.createElement("img");
-        frozenImage.className = "bubble-media-full";
-        frozenImage.alt = "";
-        frozenImage.draggable = false;
-        frozenImage.src = canvas.toDataURL("image/png");
-        media.replaceWith(frozenImage);
-        const mediaState = bubbleMediaStates.get(message);
-        if (mediaState) mediaState.source = frozenImage;
-      } catch (error) {
-        console.warn("Could not freeze an older animated chat bubble:", error);
-      }
+      sampleBubbleBackground(message, media, path,
+        !animateMedia && isPotentiallyAnimatedBubbleImage(path));
     };
   }
   media.onerror = () => {
     console.error("Could not load shared chat bubble media:", path);
     mediaLayer.remove();
+    bubbleMediaVisibilityObserver.unobserve(message);
     bubbleMediaResizeObserver.unobserve(message);
     message.classList.remove("has-bubble-media", "bubble-needs-plate");
     delete message.dataset.bubblePath;
   };
-  media.src = url;
   mediaLayer.appendChild(media);
   message.appendChild(mediaLayer);
   bubbleMediaResizeObserver.observe(message);
+  bubbleMediaVisibilityObserver.observe(message);
   const style = bubbleStyleCache.get(path);
   if (style) {
     applyBubbleStyleToMessage(message, style);
@@ -895,7 +1195,7 @@ function renderBubbleProfilePreview() {
   const version = path ? String(bubbleAssetVersion(path)) : "";
   if (preview.dataset.bubblePath === path &&
       preview.dataset.bubbleVersion === version) return;
-  bubbleMediaResizeObserver.unobserve(preview);
+  clearRenderedMessagesForElement(preview);
   preview.querySelector(".bubble-media")?.remove();
   preview.classList.remove("has-bubble-media", "bubble-needs-plate");
   preview.style.removeProperty("--bubble-text");
@@ -911,6 +1211,7 @@ function refreshBubbleContrast(animateOnly = false) {
   const paths = new Set();
   const animatedPaths = new Set();
   for (const message of document.querySelectorAll(".msg.has-bubble-media")) {
+    if (!bubbleMediaStates.get(message)?.isVisible) continue;
     const path = message.dataset.bubblePath;
     if (!path) continue;
     const isAnimated = message.dataset.animateBubbleVideo === "true" &&
@@ -1108,6 +1409,156 @@ function peerName(ip) {
     (!local && ownLuoguId === luoguId);
   return duplicate ? `${name}（${ip}）` : name;
 }
+function profileBioFor(ip) {
+  return state.localIps.includes(ip)
+    ? ownBio : (remoteBubbleAppearances[ip]?.bio || "");
+}
+function profileBioSnippet(bio, maximum = 20) {
+  const characters = [...String(bio || "")];
+  if (!characters.length) return "";
+  return characters.length > maximum
+    ? `${characters.slice(0, maximum).join("")}…`
+    : characters.join("");
+}
+let profilePopoverShowTimer = 0;
+let profilePopoverHideTimer = 0;
+let profilePopoverRemoveTimer = 0;
+function clearProfilePopoverTimers() {
+  clearTimeout(profilePopoverShowTimer);
+  clearTimeout(profilePopoverHideTimer);
+  clearTimeout(profilePopoverRemoveTimer);
+}
+function setProfilePopoverContent(anchor) {
+  const popover = $("profile-popover");
+  const wasHidden = popover.hidden;
+  popover.hidden = false;
+  const bounds = anchor.getBoundingClientRect();
+  const sessionBounds = anchor.closest(".item")?.getBoundingClientRect() || bounds;
+  const left = Math.max(12, sessionBounds.left);
+  popover.style.width = `${Math.max(160, Math.min(320, window.innerWidth - left - 12))}px`;
+  const below = bounds.bottom + 6;
+  const top = below + popover.offsetHeight <= window.innerHeight - 12
+    ? below : Math.max(12, bounds.top - popover.offsetHeight - 8);
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+  popover.classList.toggle("profile-popover-above", top < below);
+  if (wasHidden) {
+    popover.classList.remove("profile-popover-visible");
+    requestAnimationFrame(() => {
+      if (!popover.hidden) popover.classList.add("profile-popover-visible");
+    });
+  } else {
+    popover.classList.add("profile-popover-visible");
+  }
+}
+function hideProfilePopoverSoon() {
+  clearTimeout(profilePopoverShowTimer);
+  clearTimeout(profilePopoverHideTimer);
+  clearTimeout(profilePopoverRemoveTimer);
+  profilePopoverHideTimer = window.setTimeout(() => {
+    const popover = $("profile-popover");
+    popover.classList.remove("profile-popover-visible");
+    profilePopoverRemoveTimer = window.setTimeout(() => {
+      if (!popover.classList.contains("profile-popover-visible")) popover.hidden = true;
+    }, 190);
+  }, 180);
+}
+function keepProfilePopoverOpen() {
+  clearProfilePopoverTimers();
+}
+function scheduleProfilePopover(element, open, delay = 500) {
+  clearProfilePopoverTimers();
+  profilePopoverShowTimer = window.setTimeout(() => {
+    if (element.isConnected) open();
+  }, delay);
+}
+function openProfilePopover(ip, anchor) {
+  if (!ip || (!state.localIps.includes(ip) &&
+      !state.online.some(peer => peer.ip === ip) &&
+      !state.groups.some(group => group.members?.includes(ip)))) return;
+  clearProfilePopoverTimers();
+  const name = peerName(ip);
+  const avatarHost = $("profile-card-avatar");
+  const avatar = createLuoguAvatar(
+    luoguIdForPeer(ip), "profile-card-avatar-image", `${name} 的洛谷头像`
+  );
+  avatarHost.replaceChildren(avatar || document.createTextNode(initials(name)));
+  $("profile-card-name").innerHTML = peerDisplayMarkup(ip, name);
+  $("profile-card-id").textContent = ip;
+  $("profile-card-bio").textContent = profileBioFor(ip) || "暂无个人简介";
+  $("profile-card-chat").hidden = state.localIps.includes(ip);
+  $("profile-card-mention").hidden =
+    state.currentChat?.type !== "group" || state.localIps.includes(ip);
+  $("profile-card-chat").onclick = () => {
+    selectChat({ type: "peer", id: ip, name });
+    $("profile-popover").hidden = true;
+  };
+  $("profile-card-mention").onclick = () => {
+    insertMention(ip);
+    $("profile-popover").hidden = true;
+  };
+  setProfilePopoverContent(anchor);
+}
+function openGroupPopover(groupId, anchor) {
+  const group = state.groups.find(item => item.groupId === groupId);
+  if (!group) return;
+  clearProfilePopoverTimers();
+  $("profile-card-avatar").replaceChildren(
+    document.createTextNode(initials(group.name || "群聊"))
+  );
+  $("profile-card-name").textContent = group.name || "群聊";
+  $("profile-card-id").textContent = group.groupId;
+  $("profile-card-bio").textContent = group.description || "暂无群简介";
+  $("profile-card-chat").hidden = true;
+  $("profile-card-mention").hidden = true;
+  setProfilePopoverContent(anchor);
+}
+function bindPopoverTarget(element, open, clickToOpen = false) {
+  if (!element) return;
+  element.addEventListener("mouseenter", () =>
+    scheduleProfilePopover(element, () => open(), 500));
+  element.addEventListener("mouseleave", hideProfilePopoverSoon);
+  element.addEventListener("focus", () =>
+    scheduleProfilePopover(element, () => open(), 350));
+  element.addEventListener("blur", hideProfilePopoverSoon);
+  if (clickToOpen) {
+    element.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearProfilePopoverTimers();
+      open();
+    });
+  }
+}
+function bindProfilePopover(element, ip, clickToOpen = false) {
+  if (ip) bindPopoverTarget(element, () => openProfilePopover(ip, element), clickToOpen);
+}
+function bindGroupPopover(element, groupId, clickToOpen = false) {
+  if (groupId) bindPopoverTarget(element, () => openGroupPopover(groupId, element), clickToOpen);
+}
+function appendChatSubInfo(sub, chat, group) {
+  const isGroup = chat.type === "group";
+  const profileIp = isGroup ? "" : chat.id;
+  const id = document.createElement("span");
+  id.className = "chat-id-text";
+  id.textContent = chat.id;
+  if (isGroup) bindGroupPopover(id, chat.id, true);
+  else bindProfilePopover(id, profileIp, true);
+  sub.replaceChildren(id);
+  const snippet = isGroup
+    ? profileBioSnippet(group?.description || "")
+    : profileBioSnippet(profileBioFor(profileIp));
+  if (!snippet) return;
+  const preview = document.createElement("button");
+  preview.type = "button";
+  preview.className = "profile-bio-snippet";
+  preview.textContent = ` · ${snippet}`;
+  if (isGroup) bindGroupPopover(preview, chat.id, true);
+  else bindProfilePopover(preview, profileIp, true);
+  sub.appendChild(preview);
+}
+$("profile-popover").addEventListener("mouseenter", keepProfilePopoverOpen);
+$("profile-popover").addEventListener("mouseleave", hideProfilePopoverSoon);
 function isPeerBlocked(ip) {
   return state.blockedPeers.includes(ip);
 }
@@ -1181,7 +1632,7 @@ function renderBlockedPeers() {
     info.className = "member-info";
     const name = document.createElement("div");
     name.className = "peer-check-name";
-    name.textContent = peerName(ip);
+    name.innerHTML = peerDisplayMarkup(ip);
     const address = document.createElement("div");
     address.className = "peer-check-ip";
     address.textContent = ip;
@@ -1198,7 +1649,20 @@ function renderBlockedPeers() {
 }
 
 function clearRenderedMessagesForElement(message) {
+  bubbleMediaVisibilityObserver.unobserve(message);
   bubbleMediaResizeObserver.unobserve(message);
+  const state = bubbleMediaStates.get(message);
+  if (state) {
+    state.generation++;
+    state.loading = false;
+    state.isVisible = false;
+    bubbleMediaStates.delete(message);
+  }
+  const objectUrl = bubbleMediaObjectUrls.get(message);
+  if (objectUrl) {
+    URL.revokeObjectURL(objectUrl);
+    bubbleMediaObjectUrls.delete(message);
+  }
   for (const media of message.querySelectorAll("video")) {
     media.pause();
     media.onloadeddata = null;
@@ -1206,6 +1670,11 @@ function clearRenderedMessagesForElement(message) {
     media.onerror = null;
     media.removeAttribute("src");
     media.load();
+  }
+  for (const image of message.querySelectorAll(".bubble-media img")) {
+    image.onload = null;
+    image.onerror = null;
+    image.removeAttribute("src");
   }
 }
 function clearRenderedMessages(container) {
@@ -1252,11 +1721,12 @@ function requestPeerBlockChange(ip, blocked) {
 
 function renderSidebar() {
   const label = state.displayName || "…";
-  $("me").textContent = label;
+  $("me").innerHTML = peerDisplayMarkup(state.localIps[0] || "", label);
   $("me").title = state.localIps.join(", ");
 
   const conversations = new Map();
   for (const p of state.online) {
+    if (state.localIps.includes(p.ip)) continue;
     conversations.set("peer:" + p.ip, { type: "peer", id: p.ip, name: peerName(p.ip) });
   }
   for (const g of state.groups) {
@@ -1264,6 +1734,7 @@ function renderSidebar() {
       type: "group",
       id: g.groupId,
       name: g.name,
+      description: g.description || "",
       owner: g.owner,
       isOwner: g.isOwner,
       memberCount: g.memberCount ?? (g.members ? g.members.length : 0),
@@ -1277,6 +1748,7 @@ function renderSidebar() {
     const type = k.slice(0, splitAt);
     if (!["peer", "group"].includes(type)) continue;
     const id = k.slice(splitAt + 1);
+    if (type === "peer" && state.localIps.includes(id)) continue;
     if (nativeStateLoaded && type === "group" &&
         !state.groups.some(group => group.groupId === id)) continue;
     if (!conversations.has(k)) {
@@ -1284,15 +1756,23 @@ function renderSidebar() {
     }
   }
   if (state.currentChat) {
+    if (state.currentChat.type === "peer" &&
+        state.localIps.includes(state.currentChat.id)) {
+      state.currentChat = null;
+    }
+  }
+  if (state.currentChat) {
     const k = chatKey(state.currentChat);
     const hasHistory = Array.isArray(state.messages[k]) && state.messages[k].length > 0;
     const isOnline = state.currentChat.type === "peer" &&
       state.online.some(peer => peer.ip === state.currentChat.id);
+    const isGroupMember = state.currentChat.type === "peer" &&
+      state.groups.some(group => group.members?.includes(state.currentChat.id));
     const isGroup = state.currentChat.type === "group";
     const isKnownGroup = isGroup &&
       state.groups.some(group => group.groupId === state.currentChat.id);
     if ((!nativeStateLoaded && isGroup && hasHistory) ||
-        (!isGroup && (hasHistory || isOnline)) || isKnownGroup) {
+        (!isGroup && (hasHistory || isOnline || isGroupMember)) || isKnownGroup) {
       if (!conversations.has(k)) conversations.set(k, state.currentChat);
     } else {
       state.currentChat = null;
@@ -1318,23 +1798,30 @@ function renderSidebar() {
     const lastMessage = messages[messages.length - 1];
     const unread = state.unread[key] || 0;
     const isOnline = isGroup || state.online.some(peer => peer.ip === chat.id);
+    const titleName = isGroup
+      ? escapeHtml(chat.name || chat.id)
+      : peerDisplayMarkup(chat.id, chat.name || chat.id);
     const div = document.createElement("div");
     div.className = "item" + (active ? " active" : "");
     div.dataset.chatKey = key;
     div.innerHTML = `
       <div class="item-avatar">${escapeHtml(initials(chat.name))}</div>
       <div class="item-body">
-        <div class="item-title">${isGroup ? "群聊 · " : ""}${escapeHtml(chat.name || chat.id)}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}${!isGroup && isPeerBlocked(chat.id) ? '<span class="blocked-badge">已拉黑</span>' : ""}${isChatNotificationsMuted(chat) ? '<span class="notification-muted-icon" title="此会话已关闭通知" aria-label="此会话已关闭通知"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h14M10 21h4M4 4l16 16"/></svg></span>' : ""}</div>
+        <div class="item-title">${isGroup ? "群聊 · " : ""}${titleName}${isGroup && chat.isOwner ? '<span class="owner-badge">群主</span>' : ""}${!isOnline ? '<span class="offline-badge">离线</span>' : ""}${!isGroup && isPeerBlocked(chat.id) ? '<span class="blocked-badge">已拉黑</span>' : ""}${isChatNotificationsMuted(chat) ? '<span class="notification-muted-icon" title="此会话已关闭通知" aria-label="此会话已关闭通知"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h14M10 21h4M4 4l16 16"/></svg></span>' : ""}</div>
         <div class="chat-preview-row">
           <div class="item-sub chat-preview">${escapeHtml(lastMessage ? (lastMessage.retracted ? "撤回了一条消息" : lastMessage.type === "file" ? `文件：${lastMessage.name}` : lastMessage.text) : isGroup ? `${chat.memberCount || 0} 人` : chat.id)}</div>
           ${unread ? `<span class="unread-badge">${unread > 99 ? "99+" : unread}</span>` : ""}
         </div>
       </div>
     `;
+    const avatarTarget = div.querySelector(".item-avatar");
+    avatarTarget.tabIndex = 0;
     if (!isGroup) {
       const avatar = createLuoguAvatar(luoguIdForPeer(chat.id), "", `${chat.name || chat.id} 的洛谷头像`);
-      if (avatar) div.querySelector(".item-avatar").replaceChildren(avatar);
+      if (avatar) avatarTarget.replaceChildren(avatar);
     }
+    if (isGroup) bindGroupPopover(avatarTarget, chat.id);
+    else bindProfilePopover(avatarTarget, chat.id);
     div.onclick = () => selectChat(chat);
     chats.appendChild(div);
   }
@@ -1350,9 +1837,10 @@ function renderSidebar() {
     const div = document.createElement("div");
     div.className = "invite-item";
     div.innerHTML = `
-      <div><strong>${escapeHtml(peerName(iv.inviter))}</strong> 邀请你加入</div>
+      <div><strong>${peerDisplayMarkup(iv.inviter)}</strong> 邀请你加入</div>
       <div>「${escapeHtml(iv.name)}」</div>
     `;
+    bindProfilePopover(div.querySelector("strong .peer-display-name"), iv.inviter);
     div.onclick = () => openInviteDialog(iv);
     invites.appendChild(div);
   }
@@ -1376,6 +1864,7 @@ function renderChat() {
   hasRenderedChat = true;
 
   if (!state.currentChat) {
+    closeMentionList();
     header.textContent = "选择一个会话";
     sub.textContent = "";
     $("btn-group-manage").hidden = true;
@@ -1393,6 +1882,7 @@ function renderChat() {
   }
 
   const isGroup = state.currentChat.type === "group";
+  if (!isGroup) closeMentionList();
   const notificationsMuted = isChatNotificationsMuted(state.currentChat);
   const peerBlocked = !isGroup && isPeerBlocked(state.currentChat.id);
   const peerOnline = isGroup || state.online.some(peer => peer.ip === state.currentChat.id);
@@ -1414,18 +1904,23 @@ function renderChat() {
     : peerOnline ? "输入消息...（支持 Markdown / KaTeX）"
     : "对方离线，可以先编辑；上线后发送";
   updateMessageCounter();
-  header.textContent =
-    (isGroup ? "群聊 · " : "私聊 · ") +
-    (isGroup ? (state.currentChat.name || state.currentChat.id.slice(0, 16))
-      : peerName(state.currentChat.id));
-  sub.textContent = newerPeer
-    ? `${state.currentChat.id} · 对方版本较新`
-    : state.currentChat.id;
+  const group = isGroup
+    ? state.groups.find(item => item.groupId === state.currentChat.id) : null;
+  header.replaceChildren(document.createTextNode(isGroup ? "群聊 · " : "私聊 · "));
+  const headerName = document.createElement("span");
+  headerName.innerHTML = isGroup
+    ? escapeHtml(state.currentChat.name || state.currentChat.id.slice(0, 16))
+    : peerDisplayMarkup(state.currentChat.id, peerName(state.currentChat.id));
+  header.appendChild(headerName);
+  appendChatSubInfo(sub, state.currentChat, group);
+  if (newerPeer) {
+    const versionNote = document.createElement("span");
+    versionNote.textContent = " · 对方版本较新";
+    sub.appendChild(versionNote);
+  }
 
   const renderedMessages = currentMessages();
   syncHistorySelectionToolbar(renderedMessages.length);
-  const group = state.currentChat.type === "group"
-    ? state.groups.find(item => item.groupId === state.currentChat.id) : null;
   const latestAnimatedBubbleBySender = new Map();
   for (const message of renderedMessages) {
     const path = bubblePathForMessage(message);
@@ -1507,7 +2002,9 @@ function renderChat() {
         );
         if (avatar) metaElement.appendChild(avatar);
         const sender = document.createElement("span");
-        sender.textContent = meta;
+        sender.className = "profile-name-trigger";
+        sender.innerHTML = peerDisplayMarkup(m.from, meta);
+        bindProfilePopover(sender, m.from, true);
         metaElement.appendChild(sender);
         if (showOwnerBadge) {
           const ownerBadge = document.createElement("span");
@@ -1581,7 +2078,10 @@ function renderChat() {
     messagesChanged = true;
   }
   state.animatedMessageIds.clear();
-  if (messagesChanged) refreshBubbleContrast();
+  if (messagesChanged) {
+    refreshBubbleContrast();
+    updateKatexOverflow(msgs);
+  }
   if (messagesChanged) msgs.scrollTop = msgs.scrollHeight;
 }
 
@@ -1741,9 +2241,13 @@ function render() {
 
 function selectChat(c) {
   if (!appUnlocked) return;
+  if (c.type === "peer" && state.localIps.includes(c.id)) return;
+  const isGroupMember = c.type === "peer" &&
+    state.groups.some(group => group.members?.includes(c.id));
   if (c.type === "peer" &&
       !state.online.some(peer => peer.ip === c.id) &&
-      !(Array.isArray(state.messages[chatKey(c)]) && state.messages[chatKey(c)].length > 0)) return;
+      !(Array.isArray(state.messages[chatKey(c)]) && state.messages[chatKey(c)].length > 0) &&
+      !isGroupMember) return;
   historySelectionMode = false;
   historySelectedIndexes.clear();
   state.currentChat = c;
@@ -1966,7 +2470,7 @@ $("lock-form").addEventListener("submit", event => {
 function openInviteDialog(iv) {
   const dlg = $("dialog-invite");
   $("invite-text").innerHTML =
-    `<strong>${escapeHtml(peerName(iv.inviter))}</strong> 邀请你加入群聊<br>「${escapeHtml(iv.name)}」<br>是否同意？`;
+    `<strong>${peerDisplayMarkup(iv.inviter)}</strong> 邀请你加入群聊<br>「${escapeHtml(iv.name)}」<br>是否同意？`;
   dlg.dataset.inviteId = iv.inviteId;
   dlg.showModal();
 }
@@ -1995,7 +2499,7 @@ function renderGroupPeerChecklist() {
     row.innerHTML = `
       <input type="checkbox" value="${escapeHtml(p.ip)}">
       <div>
-        <div class="peer-check-name">${escapeHtml(p.name || "匿名")}</div>
+        <div class="peer-check-name">${peerDisplayMarkup(p.ip, p.name || "匿名")}</div>
         <div class="peer-check-ip">${escapeHtml(p.ip)}</div>
       </div>
     `;
@@ -2018,6 +2522,21 @@ $("btn-group-ok").onclick = () => {
   if (checked.length === 0) { toast("请至少选择一个在线设备"); return; }
   post({ type: "createGroup", name, invitees: checked.join(",") });
   $("dialog-create-group").close();
+};
+$("btn-join-group").onclick = () => {
+  $("join-group-id").value = "";
+  $("dialog-join-group").showModal();
+  $("join-group-id").focus();
+};
+$("btn-join-group-cancel").onclick = () => $("dialog-join-group").close();
+$("btn-join-group-submit").onclick = () => {
+  const groupId = $("join-group-id").value.trim();
+  if (!groupId) {
+    toast("请输入群聊 ID");
+    return;
+  }
+  post({ type: "joinGroup", groupId });
+  $("dialog-join-group").close();
 };
 
 const confirmationQueue = [];
@@ -2058,10 +2577,14 @@ function renderGroupManager() {
   const owner = group.isOwner === true;
   $("manage-group-name").value = group.name || "";
   $("manage-group-name").disabled = !owner;
+  $("manage-group-description").value = group.description || "";
+  $("manage-group-description").disabled = !owner;
+  updateGroupDescriptionCounter();
   $("manage-group-role").textContent = owner
-    ? "你是群主，可以管理群名称、成员和邀请。"
+    ? "你是群主，可以管理群名称、群简介、成员和邀请。"
     : `群主：${peerName(group.owner)}。你可以退出群聊。`;
   $("btn-manage-rename").hidden = !owner;
+  $("btn-manage-description").hidden = !owner;
   $("btn-manage-invite").hidden = !owner;
   $("manage-group-invite-label").hidden = !owner;
   $("manage-group-invitees").hidden = !owner;
@@ -2076,7 +2599,8 @@ function renderGroupManager() {
     row.className = "member-row";
     const info = document.createElement("div");
     info.className = "member-info";
-    info.innerHTML = `<div class="peer-check-name">${escapeHtml(peerName(ip))}${ip === group.owner ? '<span class="owner-badge">群主</span>' : ""}</div><div class="peer-check-ip">${escapeHtml(ip)}</div>`;
+    info.innerHTML = `<div class="peer-check-name">${peerDisplayMarkup(ip)}${ip === group.owner ? '<span class="owner-badge">群主</span>' : ""}</div><div class="peer-check-ip">${escapeHtml(ip)}</div>`;
+    bindProfilePopover(info.querySelector(".peer-check-name"), ip, true);
     row.appendChild(info);
     if (owner && ip !== group.owner) {
       const remove = document.createElement("button");
@@ -2103,7 +2627,7 @@ function renderGroupManager() {
     for (const peer of available) {
       const row = document.createElement("label");
       row.className = "peer-check-row";
-      row.innerHTML = `<input type="checkbox" value="${escapeHtml(peer.ip)}"><div><div class="peer-check-name">${escapeHtml(peer.name || "匿名")}</div><div class="peer-check-ip">${escapeHtml(peer.ip)}</div></div>`;
+      row.innerHTML = `<input type="checkbox" value="${escapeHtml(peer.ip)}"><div><div class="peer-check-name">${peerDisplayMarkup(peer.ip, peer.name || "匿名")}</div><div class="peer-check-ip">${escapeHtml(peer.ip)}</div></div>`;
       invitees.appendChild(row);
     }
   }
@@ -2125,6 +2649,22 @@ $("btn-manage-rename").onclick = () => {
   const name = $("manage-group-name").value.trim();
   if (!name) { toast("群名称不能为空"); return; }
   post({ type: "manageGroup", action: "rename", groupId: managedGroupId, name });
+};
+$("manage-group-description").addEventListener("input", updateGroupDescriptionCounter);
+function updateGroupDescriptionCounter() {
+  const field = $("manage-group-description");
+  const characters = [...field.value];
+  if (characters.length > 60) field.value = characters.slice(0, 60).join("");
+  $("manage-group-description-counter").textContent =
+    `${Math.min(characters.length, 60)} / 60`;
+}
+$("btn-manage-description").onclick = () => {
+  post({
+    type: "manageGroup",
+    action: "description",
+    groupId: managedGroupId,
+    description: $("manage-group-description").value,
+  });
 };
 $("btn-manage-invite").onclick = () => {
   const checked = Array.from(
@@ -2171,6 +2711,8 @@ function updateCpoauthSettingsStatus() {
 function openSettings() {
   settingsBubbleAppearanceOriginal = { ...ownBubbleAppearance };
   $("settings-name").value = state.displayName || ownLuoguName || "";
+  $("settings-bio").value = ownBio;
+  updateBioCounter();
   $("settings-cpoauth-client-secret").value = "";
   $("setting-bubble-card").checked = ownBubbleAppearance.showCard;
   $("setting-bubble-text-color").value = ownBubbleAppearance.textColor;
@@ -2200,6 +2742,14 @@ function openSettings() {
   refreshBubbleContrast();
   post({ type: "getState" });
 }
+function updateBioCounter() {
+  const field = $("settings-bio");
+  const characters = [...field.value];
+  if (characters.length > 60) field.value = characters.slice(0, 60).join("");
+  const count = Math.min(characters.length, 60);
+  $("settings-bio-counter").textContent = `${count} / 60`;
+}
+$("settings-bio").addEventListener("input", updateBioCounter);
 $("btn-settings").onclick = openSettings;
 $("btn-cpoauth-authorize").addEventListener("click", () => {
   $("btn-cpoauth-authorize").disabled = true;
@@ -2403,6 +2953,11 @@ function saveSettings() {
     toast("显示名仅允许中文和可见 ASCII 字符，不允许反斜杠、换行或不可见字符");
     return;
   }
+  const bio = $("settings-bio").value;
+  if ([...bio].length > 60) {
+    toast("个人简介不能超过 60 字");
+    return;
+  }
   const targetLockEnabled = $("setting-app-lock").checked;
   const newPassword = $("setting-app-lock-password").value;
   const confirmPassword = $("setting-app-lock-confirm").value;
@@ -2435,6 +2990,7 @@ function saveSettings() {
   setChatFontSize($("setting-chat-size").value);
   if (lockRequest) post(lockRequest);
   state.displayName = name;
+  ownBio = bio;
   profileInitialized = true;
   localStorage.setItem("lanchat.displayName", name);
   if (!ownLuoguId) localStorage.setItem("lanchat.customDisplayName", name);
@@ -2574,6 +3130,10 @@ $("send").onclick = () => {
     return;
   }
   if (state.currentChat.type === "peer") {
+    if (state.localIps.includes(state.currentChat.id)) {
+      toast("不能给自己发送私聊");
+      return;
+    }
     if (isPeerBlocked(state.currentChat.id)) {
       toast("已拉黑此设备，无法发送消息");
       return;
@@ -2600,9 +3160,110 @@ $("send").onclick = () => {
   }
   $("input").value = "";
   $("input").style.height = "auto";
+  closeMentionList();
   updateMessageCounter();
 };
+let mentionCandidates = [];
+let mentionStart = -1;
+let mentionActiveIndex = 0;
+function closeMentionList() {
+  mentionCandidates = [];
+  mentionStart = -1;
+  $("mention-list").hidden = true;
+  $("mention-list").replaceChildren();
+}
+function insertMention(ip) {
+  if (state.currentChat?.type !== "group") return;
+  const memberName = peerName(ip);
+  const input = $("input");
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  const prefix = start > 0 && !/\s/.test(input.value[start - 1]) ? " " : "";
+  const suffix = end < input.value.length && !/\s/.test(input.value[end]) ? " " : "";
+  input.setRangeText(`${prefix}@${memberName}${suffix}`, start, end, "end");
+  input.focus();
+  closeMentionList();
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+function updateMentionSuggestions() {
+  const input = $("input");
+  if (state.currentChat?.type !== "group") {
+    closeMentionList();
+    return;
+  }
+  const caret = input.selectionStart;
+  const beforeCaret = input.value.slice(0, caret);
+  const atIndex = beforeCaret.lastIndexOf("@");
+  if (atIndex < 0 || (atIndex > 0 && !/\s/.test(beforeCaret[atIndex - 1]))) {
+    closeMentionList();
+    return;
+  }
+  const query = beforeCaret.slice(atIndex + 1).toLocaleLowerCase();
+  if (/\s/.test(query)) {
+    closeMentionList();
+    return;
+  }
+  const group = state.groups.find(item => item.groupId === state.currentChat.id);
+  if (!group) {
+    closeMentionList();
+    return;
+  }
+  mentionCandidates = (group.members || [])
+    .filter(ip => !state.localIps.includes(ip))
+    .map(ip => ({ ip, name: peerName(ip) }))
+    .filter(candidate =>
+      candidate.name.toLocaleLowerCase().includes(query) ||
+      candidate.ip.toLocaleLowerCase().includes(query));
+  if (!mentionCandidates.length) {
+    closeMentionList();
+    return;
+  }
+  mentionStart = atIndex;
+  mentionActiveIndex = Math.min(mentionActiveIndex, mentionCandidates.length - 1);
+  const list = $("mention-list");
+  list.replaceChildren();
+  mentionCandidates.forEach((candidate, index) => {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = index === mentionActiveIndex ? "mention-option active" : "mention-option";
+    option.innerHTML = `${peerDisplayMarkup(candidate.ip, candidate.name)}<span>${escapeHtml(candidate.ip)}</span>`;
+    option.addEventListener("mousedown", event => event.preventDefault());
+    option.addEventListener("click", () => {
+      input.setRangeText(`@${candidate.name} `, mentionStart, input.selectionStart, "end");
+      input.focus();
+      closeMentionList();
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    list.appendChild(option);
+  });
+  list.hidden = false;
+}
 $("input").addEventListener("keydown", e => {
+  if (!$("mention-list").hidden && mentionCandidates.length) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const direction = e.key === "ArrowDown" ? 1 : -1;
+      mentionActiveIndex =
+        (mentionActiveIndex + direction + mentionCandidates.length) % mentionCandidates.length;
+      updateMentionSuggestions();
+      return;
+    }
+    if (e.key === "Escape") {
+      closeMentionList();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      const candidate = mentionCandidates[mentionActiveIndex];
+      if (candidate) {
+        const input = $("input");
+        input.setRangeText(`@${candidate.name} `, mentionStart, input.selectionStart, "end");
+        closeMentionList();
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     $("send").click();
@@ -2612,6 +3273,7 @@ $("input").addEventListener("input", () => {
   const el = $("input");
   el.style.height = "auto";
   el.style.height = Math.min(el.scrollHeight, 140) + "px";
+  updateMentionSuggestions();
   updateMessageCounter();
 });
 
@@ -2693,6 +3355,7 @@ function handleMessage(e) {
         if (!$("dialog-settings").open) $("settings-name").value = msg.displayName;
       }
       state.online = msg.online || [];
+      requestLuoguAwardInfo(ownLuoguId);
       if (typeof msg.version === "string") {
         state.version = msg.version;
         $("app-version").textContent = `当前版本：${msg.version}`;
@@ -2705,6 +3368,7 @@ function handleMessage(e) {
       let removedCurrentGroup = false;
       if (state.currentChat?.type === "peer" &&
           !state.online.some(peer => peer.ip === state.currentChat.id) &&
+          !state.groups.some(group => group.members?.includes(state.currentChat.id)) &&
           !(Array.isArray(state.messages[chatKey(state.currentChat)]) &&
             state.messages[chatKey(state.currentChat)].length > 0)) {
         state.currentChat = null;
@@ -2845,6 +3509,29 @@ function handleMessage(e) {
     }
     case "groupMessageFailed":
       toast("群消息发送失败");
+      break;
+    case "groupJoinPending":
+      toast(`已发送加入「${msg.groupId}」的申请，等待群主处理`);
+      break;
+    case "groupJoinSendFailed":
+      toast(msg.message || "无法发送群聊加入申请");
+      break;
+    case "groupJoinRequest":
+      void confirmAction(
+        "群聊加入申请",
+        `${peerName(msg.requester)} 申请加入「${msg.name}」。`,
+        "同意加入"
+      ).then(accepted => post({
+        type: "answerGroupJoin",
+        groupId: msg.groupId,
+        requester: msg.requester,
+        accepted,
+      }));
+      break;
+    case "groupJoinResult":
+      toast(msg.accepted === true
+        ? `群主已同意你加入「${msg.name || msg.groupId}」`
+        : `群主拒绝了加入「${msg.name || msg.groupId}」的申请`);
       break;
     case "messageRetracted":
       applyMessageRetraction(msg.chatType, msg.chatId, msg.messageId);
@@ -3029,6 +3716,9 @@ function handleMessage(e) {
     case "updatePageOpenFailed":
       toast("无法打开更新页面，请检查系统浏览器设置");
       break;
+    case "externalLinkOpenFailed":
+      toast("无法打开此 Markdown 链接，请检查系统浏览器设置");
+      break;
     case "sendFailed":
       {
         const pending = pendingPrivateMessages.get(msg.messageId);
@@ -3077,6 +3767,7 @@ function handleMessage(e) {
       }
       ownLuoguId = msg.id;
       ownLuoguName = msg.name;
+      requestLuoguAwardInfo(ownLuoguId);
       localStorage.setItem("lanchat.cpoauthLuoguId", ownLuoguId);
       localStorage.setItem("lanchat.cpoauthLuoguName", ownLuoguName);
       state.displayName = ownLuoguName;
@@ -3088,6 +3779,20 @@ function handleMessage(e) {
       renderSidebar();
       renderChat();
       toast(`已认证洛谷账号「${ownLuoguName}」`);
+      break;
+    case "luoguAwardInfo":
+      if (msg.success !== true || !validLuoguId(msg.id)) {
+        console.warn("Could not load Luogu award information:", msg.message || "unknown error");
+        break;
+      }
+      luoguAwardInfoById[msg.id] = {
+        ccfLevel: Number.isInteger(Number(msg.ccfLevel))
+          ? Math.max(0, Math.min(100, Number(msg.ccfLevel))) : 0,
+        hasAwards: msg.hasAwards === true,
+      };
+      localStorage.setItem("lanchat.luoguAwardInfo", JSON.stringify(luoguAwardInfoById));
+      renderSidebar();
+      renderChat();
       break;
     case "bubbleProfileSaved":
       finishBubbleProfileUpload();
@@ -3144,7 +3849,10 @@ function handleMessage(e) {
           cpoauthVerified: msg.cpoauthVerified === true,
           luoguId: msg.cpoauthVerified === true && validLuoguId(msg.luoguId)
             ? msg.luoguId : "",
+          bio: typeof msg.bio === "string" && [...msg.bio].length <= 60
+            ? msg.bio : "",
         };
+        requestLuoguAwardInfo(remoteBubbleAppearances[msg.from].luoguId);
         localStorage.setItem("lanchat.remoteBubbleAppearances",
           JSON.stringify(remoteBubbleAppearances));
         applyBubbleAppearances();

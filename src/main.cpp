@@ -345,6 +345,13 @@ static std::mutex g_historyPersistMutex;
 static std::atomic<bool> g_updateCheckRunning{false};
 static std::atomic<bool> g_cpoauthRunning{false};
 static std::atomic<bool> g_cpoauthCancelled{false};
+struct LuoguAwardInfo {
+    uint64_t ccfLevel = 0;
+    bool hasAwards = false;
+};
+static std::mutex g_luoguAwardMutex;
+static std::unordered_map<std::string, LuoguAwardInfo> g_luoguAwardCache;
+static std::unordered_set<std::string> g_luoguAwardPending;
 static constexpr char CPOAUTH_CLIENT_ID[] = "b1f91ca0-ab2e-4ab2-abe9-23905eb26744";
 static SOCKET g_listenSock = INVALID_SOCKET;
 static std::thread g_acceptThread;
@@ -854,6 +861,7 @@ static void queueDesktopNotification(const std::string& title, const std::string
 struct Group {
     std::string groupId;
     std::string name;
+    std::string description;
     std::string owner;              // 创建者 ip（本机则是 localIps[0]）
     bool isOwner = false;
     int epoch = 1;
@@ -2668,6 +2676,7 @@ static std::string buildStateJson() {
             if (!first) groupsJson += ","; first = false;
             groupsJson += "{\"groupId\":\"" + jsonEscape(g.groupId) +
                           "\",\"name\":\"" + jsonEscape(g.name) +
+                          "\",\"description\":\"" + jsonEscape(g.description) +
                           "\",\"owner\":\"" + jsonEscape(g.owner) +
                           "\",\"isOwner\":" + (g.isOwner ? "true" : "false") +
                           ",\"epoch\":" + std::to_string(g.epoch) +
@@ -2909,6 +2918,7 @@ static std::string groupUpdatePayload(const Group& group, const std::string& act
     return "{\"action\":\"" + jsonEscape(action) +
            "\",\"groupId\":\"" + jsonEscape(group.groupId) +
            "\",\"name\":\"" + jsonEscape(group.name) +
+           "\",\"description\":\"" + jsonEscape(group.description) +
            "\",\"owner\":\"" + jsonEscape(group.owner) +
            "\",\"epoch\":\"" + std::to_string(group.epoch) +
            "\",\"members\":\"" + jsonEscape(joinMembers(group.members)) + "\"}";
@@ -2919,6 +2929,24 @@ static void broadcastGroupUpdate(const Group& group) {
     for (const auto& member : group.members) {
         if (isLocalIp(member)) continue;
         sendEncryptedToIp(member, 0x23, payload);
+    }
+}
+
+static void sendOwnedGroupUpdatesToPeer(const std::string& ip) {
+    std::vector<Group> groups;
+    {
+        std::lock_guard<std::mutex> lock(g_groupMutex);
+        for (const auto& entry : g_groups) {
+            const auto& group = entry.second;
+            if (group.isOwner && isLocalIp(group.owner) &&
+                std::find(group.members.begin(), group.members.end(), ip) !=
+                    group.members.end()) {
+                groups.push_back(group);
+            }
+        }
+    }
+    for (const auto& group : groups) {
+        sendEncryptedToIp(ip, 0x23, groupUpdatePayload(group, "sync"));
     }
 }
 
@@ -3043,11 +3071,102 @@ static bool isValidBubbleTextColor(const std::string& color) {
         });
 }
 
+static bool isValidProfileBio(const std::string& bio) {
+    if (bio.size() > 240) return false;
+    if (bio.empty()) return true;
+    const int wideLength = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, bio.data(), static_cast<int>(bio.size()),
+        nullptr, 0);
+    if (wideLength <= 0) return false;
+    std::wstring wide(static_cast<size_t>(wideLength), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bio.data(),
+            static_cast<int>(bio.size()), &wide[0], wideLength) != wideLength) return false;
+    size_t codePointCount = 0;
+    for (size_t index = 0; index < wide.size(); ++index) {
+        const uint32_t codePoint = wide[index];
+        if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+            if (++index >= wide.size() || wide[index] < 0xdc00 || wide[index] > 0xdfff)
+                return false;
+        } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+            return false;
+        } else if (codePoint < 0x20 && codePoint != '\n' &&
+                   codePoint != '\r' && codePoint != '\t') {
+            return false;
+        }
+        if (++codePointCount > 60) return false;
+    }
+    return true;
+}
+
 static bool isValidLuoguId(const std::string& id) {
     return id.size() <= 12 &&
         std::all_of(id.begin(), id.end(), [](unsigned char ch) {
             return std::isdigit(ch) != 0;
         });
+}
+
+static bool fetchLuoguAwardInfo(const std::string& id, LuoguAwardInfo& info,
+                                std::string& failureReason) {
+    if (id.empty() || !isValidLuoguId(id)) {
+        failureReason = "洛谷用户 ID 无效";
+        return false;
+    }
+    std::vector<unsigned char> response;
+    DWORD statusCode = 0;
+    if (!httpGet("https://www.luogu.com.cn/user/" + id + "?_contentOnly=1",
+                 1024 * 1024, response, statusCode, &failureReason)) return false;
+    if (statusCode != HTTP_STATUS_OK) {
+        failureReason = "洛谷资料请求返回 HTTP " + std::to_string(statusCode);
+        return false;
+    }
+    const std::string html(response.begin(), response.end());
+    const size_t marker = html.find("id=\"lentille-context\"");
+    const size_t scriptStart = marker == std::string::npos
+        ? std::string::npos : html.find('>', marker);
+    const size_t contextStart = scriptStart == std::string::npos
+        ? std::string::npos : scriptStart + 1;
+    const size_t contextEnd = contextStart == std::string::npos
+        ? std::string::npos : html.find("</script>", contextStart);
+    if (contextEnd == std::string::npos) {
+        failureReason = "洛谷资料响应格式无效";
+        return false;
+    }
+    const std::string context = html.substr(contextStart, contextEnd - contextStart);
+    const std::string user = getJsonObject(context, "user");
+    if (user.empty() || getJsonScalar(user, "uid") != id) {
+        failureReason = "洛谷资料中未找到匹配的用户";
+        return false;
+    }
+    uint64_t ccfLevel = 0;
+    const std::string levelText = getJsonScalar(user, "ccfLevel");
+    if (!levelText.empty() && !parseUnsigned(levelText, ccfLevel)) {
+        failureReason = "洛谷 CCF 等级格式无效";
+        return false;
+    }
+    const std::string prizesToken = "\"prizes\"";
+    const size_t prizesKey = context.find(prizesToken);
+    size_t prizesStart = prizesKey == std::string::npos
+        ? std::string::npos : context.find(':', prizesKey + prizesToken.size());
+    if (prizesStart != std::string::npos) {
+        ++prizesStart;
+        while (prizesStart < context.size() &&
+               std::isspace(static_cast<unsigned char>(context[prizesStart]))) ++prizesStart;
+    }
+    if (prizesStart == std::string::npos || prizesStart >= context.size() ||
+        context[prizesStart] != '[') {
+        failureReason = "洛谷奖项资料格式无效";
+        return false;
+    }
+    ++prizesStart;
+    while (prizesStart < context.size() &&
+           std::isspace(static_cast<unsigned char>(context[prizesStart]))) ++prizesStart;
+    if (context.find(']', prizesStart) == std::string::npos) {
+        failureReason = "洛谷奖项资料未完整返回";
+        return false;
+    }
+    info.ccfLevel = ccfLevel;
+    info.hasAwards = context[prizesStart] != ']';
+    return true;
 }
 
 static void startCpoauthAuthorization(std::string clientSecret) {
@@ -3189,7 +3308,8 @@ static void startCpoauthAuthorization(std::string clientSecret) {
 
 static void sendBubbleAppearanceToPeer(
     const std::string& ip, bool showCard,
-    const std::string& textColor, const std::string& luoguId);
+    const std::string& textColor, const std::string& luoguId,
+    const std::string& bio);
 
 static bool isValidBubbleProfileData(
     const std::string& extension, const std::vector<unsigned char>& bytes) {
@@ -3701,27 +3821,33 @@ static void handleBubbleAppearance(
     }
     if (action != "set") return;
     const std::string textColor = getStr(plain, "textColor");
+    const std::string bio = getStr(plain, "bio");
     const bool cpoauthVerified = getBool(plain, "cpoauthVerified");
     const std::string luoguId = cpoauthVerified ? getStr(plain, "luoguId") : "";
-    if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) return;
+    if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId) ||
+        !isValidProfileBio(bio)) return;
     g_bridge.sendToJs("{\"type\":\"bubbleAppearanceReceived\",\"from\":\"" +
         jsonEscape(session->ip) + "\",\"showCard\":" +
         (getBool(plain, "showCard") ? "true" : "false") +
         ",\"textColor\":\"" + textColor + "\",\"cpoauthVerified\":" +
         (cpoauthVerified && !luoguId.empty() ? "true" : "false") +
-        ",\"luoguId\":\"" + luoguId + "\"}");
+        ",\"luoguId\":\"" + luoguId + "\",\"bio\":\"" +
+        jsonEscape(bio) + "\"}");
 }
 
 static void sendBubbleAppearanceToPeer(
     const std::string& ip, bool showCard,
-    const std::string& textColor, const std::string& luoguId) {
+    const std::string& textColor, const std::string& luoguId,
+    const std::string& bio) {
     if (ip.empty() || isPeerBlocked(ip) || !hasConnectedPeer(ip) ||
-        !isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) return;
+        !isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId) ||
+        !isValidProfileBio(bio)) return;
     const std::string payload = "{\"version\":\"" + std::string(LANCHAT_VERSION) +
         "\",\"action\":\"set\",\"showCard\":" + (showCard ? "true" : "false") +
         ",\"textColor\":\"" + textColor +
         "\",\"cpoauthVerified\":" + (!luoguId.empty() ? "true" : "false") +
-        ",\"luoguId\":\"" + luoguId + "\"}";
+        ",\"luoguId\":\"" + luoguId + "\",\"bio\":\"" +
+        jsonEscape(bio) + "\"}";
     sendEncryptedToIp(ip, 0x17, payload);
 }
 
@@ -4368,9 +4494,15 @@ static void handleSendFileChunk(const std::string& json) {
 }
 
 // ---------- 读线程 ----------
+static void handleGroupJoinRequest(const std::shared_ptr<PeerSession>& session,
+                                   const std::string& payload);
+static void handleGroupJoinResponse(const std::shared_ptr<PeerSession>& session,
+                                    const std::string& payload);
+
 static void readerLoop(std::shared_ptr<PeerSession> session) {
     SOCKET s = session->sock;
     std::vector<unsigned char> payload;
+    sendOwnedGroupUpdatesToPeer(session->ip);
     sendEncryptedToIp(session->ip, 0x17,
         "{\"version\":\"" + std::string(LANCHAT_VERSION) + "\",\"action\":\"request\"}");
 
@@ -4499,6 +4631,14 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
                 if (!updated.groupId.empty()) broadcastGroupUpdate(updated);
             }
             pushStateToJs();
+        } else if (type == 0x25) {
+            if (!incomingPeerVersionAllowed(session->ip, getStr(plain, "version"))) {
+                notifyVersionMismatch(session, getStr(plain, "version"));
+                continue;
+            }
+            handleGroupJoinRequest(session, plain);
+        } else if (type == 0x26) {
+            handleGroupJoinResponse(session, plain);
         } else if (type == 0x22) {
             const std::string senderVersion = getStr(plain, "version");
             if (!incomingPeerVersionAllowed(session->ip, senderVersion)) {
@@ -4559,6 +4699,7 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
                 Group incoming;
                 incoming.groupId = groupId;
                 incoming.name = sanitizeGroupName(getStr(plain, "name"));
+                incoming.description = getStr(plain, "description");
                 incoming.owner = getStr(plain, "owner");
                 incoming.members = splitMembers(getStr(plain, "members"));
                 incoming.isOwner = isLocalIp(incoming.owner);
@@ -4570,6 +4711,7 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
                     incoming.members.begin(), incoming.members.end(),
                     [](const std::string& member) { return isLocalIp(member); });
                 if (!groupId.empty() && !incoming.name.empty() &&
+                    isValidProfileBio(incoming.description) &&
                     !incoming.owner.empty() && includesSelf &&
                     session->ip == incoming.owner) {
                     std::lock_guard<std::mutex> lk(g_groupMutex);
@@ -4798,9 +4940,112 @@ static void handleRespondInvite(const std::string& inviteId, bool accept) {
     pushStateToJs();
 }
 
+static void handleGroupJoinRequest(const std::shared_ptr<PeerSession>& session,
+                                   const std::string& payload) {
+    const std::string groupId = getStr(payload, "groupId");
+    if (!isSafeFileId(groupId) || isPeerBlocked(session->ip)) return;
+    Group group;
+    {
+        std::lock_guard<std::mutex> lock(g_groupMutex);
+        const auto found = g_groups.find(groupId);
+        if (found == g_groups.end() || !found->second.isOwner ||
+            !isLocalIp(found->second.owner) ||
+            std::find(found->second.members.begin(), found->second.members.end(),
+                      session->ip) != found->second.members.end()) return;
+        group = found->second;
+    }
+    g_bridge.sendToJs("{\"type\":\"groupJoinRequest\",\"groupId\":\"" +
+        jsonEscape(group.groupId) + "\",\"name\":\"" + jsonEscape(group.name) +
+        "\",\"requester\":\"" + jsonEscape(session->ip) + "\"}");
+}
+
+static void handleGroupJoinResponse(const std::shared_ptr<PeerSession>& session,
+                                    const std::string& payload) {
+    const std::string groupId = getStr(payload, "groupId");
+    if (!isSafeFileId(groupId)) return;
+    g_bridge.sendToJs("{\"type\":\"groupJoinResult\",\"groupId\":\"" +
+        jsonEscape(groupId) + "\",\"accepted\":" +
+        (getBool(payload, "accepted") ? "true" : "false") +
+        ",\"name\":\"" + jsonEscape(getStr(payload, "name")) + "\"}");
+}
+
+static void answerGroupJoinRequest(const std::string& groupId,
+                                   const std::string& requester, bool accepted) {
+    IN_ADDR address{};
+    if (!isSafeFileId(groupId) ||
+        inet_pton(AF_INET, requester.c_str(), &address) != 1) {
+        g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"群聊申请无效\"}");
+        return;
+    }
+    Group group;
+    {
+        std::lock_guard<std::mutex> lock(g_groupMutex);
+        const auto found = g_groups.find(groupId);
+        if (found == g_groups.end() || !found->second.isOwner ||
+            !isLocalIp(found->second.owner)) {
+            g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"只有群主可以处理加入申请\"}");
+            return;
+        }
+        group = found->second;
+    }
+    if (!hasConnectedPeer(requester) || isPeerBlocked(requester)) {
+        g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"申请人已离线或被拉黑\"}");
+        return;
+    }
+    bool addedRequester = false;
+    if (accepted) {
+        {
+            std::lock_guard<std::mutex> lock(g_groupMutex);
+            auto found = g_groups.find(groupId);
+            if (found == g_groups.end() || !found->second.isOwner) return;
+            if (std::find(found->second.members.begin(), found->second.members.end(),
+                          requester) == found->second.members.end()) {
+                found->second.members.push_back(requester);
+                ++found->second.epoch;
+                addedRequester = true;
+            }
+            group = found->second;
+        }
+        persistGroups();
+    }
+    const std::string response = "{\"groupId\":\"" + jsonEscape(groupId) +
+        "\",\"name\":\"" + jsonEscape(group.name) + "\",\"accepted\":" +
+        (accepted ? "true}" : "false}");
+    if (!sendEncryptedToIp(requester, 0x26, response)) {
+        if (addedRequester) {
+            bool rolledBack = false;
+            {
+                std::lock_guard<std::mutex> lock(g_groupMutex);
+                auto found = g_groups.find(groupId);
+                if (found != g_groups.end() && found->second.isOwner) {
+                    auto& members = found->second.members;
+                    const auto member = std::find(members.begin(), members.end(), requester);
+                    if (member != members.end()) {
+                        members.erase(member);
+                        ++found->second.epoch;
+                        group = found->second;
+                        rolledBack = true;
+                    }
+                }
+            }
+            if (rolledBack) {
+                persistGroups();
+                broadcastGroupUpdate(group);
+                pushStateToJs();
+            }
+        }
+        g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"无法通知申请人\"}");
+        return;
+    }
+    if (accepted) {
+        broadcastGroupUpdate(group);
+        pushStateToJs();
+    }
+}
+
 static void handleManageGroup(const std::string& action, const std::string& groupId,
-                              const std::string& name, const std::string& memberIpsCsv,
-                              const std::string& memberIp) {
+                              const std::string& name, const std::string& description,
+                              const std::string& memberIpsCsv, const std::string& memberIp) {
     Group group;
     {
         std::lock_guard<std::mutex> lk(g_groupMutex);
@@ -4824,6 +5069,25 @@ static void handleManageGroup(const std::string& action, const std::string& grou
             auto it = g_groups.find(groupId);
             if (it == g_groups.end()) return;
             it->second.name = safeName;
+            ++it->second.epoch;
+            group = it->second;
+        }
+        persistGroups();
+        broadcastGroupUpdate(group);
+        pushStateToJs();
+        return;
+    }
+
+    if (action == "description" && owner) {
+        if (!isValidProfileBio(description)) {
+            g_bridge.sendToJs("{\"type\":\"groupActionFailed\",\"message\":\"群简介不能超过 60 字或包含非法字符\"}");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_groupMutex);
+            auto it = g_groups.find(groupId);
+            if (it == g_groups.end() || !it->second.isOwner) return;
+            it->second.description = description;
             ++it->second.epoch;
             group = it->second;
         }
@@ -5042,6 +5306,25 @@ static void handleJsMessage(const std::string& json) {
         }
         return;
     }
+    if (type == "openExternalUrl") {
+        const std::string url = getStr(json, "url");
+        const bool allowed = url.size() <= 4096 &&
+            (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) &&
+            std::none_of(url.begin(), url.end(), [](unsigned char ch) {
+                return ch < 0x20 || ch == 0x7f;
+            });
+        if (!allowed) {
+            g_bridge.sendToJs("{\"type\":\"externalLinkOpenFailed\"}");
+            return;
+        }
+        const std::wstring externalUrl = utf8ToWide(url);
+        const HINSTANCE result = ShellExecuteW(
+            nullptr, L"open", externalUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            g_bridge.sendToJs("{\"type\":\"externalLinkOpenFailed\"}");
+        }
+        return;
+    }
     if (type == "setProfile") {
         std::string name = getStr(json, "name");
         if (!name.empty()) {
@@ -5068,17 +5351,64 @@ static void handleJsMessage(const std::string& json) {
         startCpoauthAuthorization(getStr(json, "clientSecret"));
         return;
     }
+    if (type == "getLuoguAwardInfo") {
+        const std::string id = getStr(json, "id");
+        if (id.empty() || !isValidLuoguId(id)) {
+            g_bridge.sendToJs("{\"type\":\"luoguAwardInfo\",\"success\":false,"
+                              "\"message\":\"洛谷用户 ID 无效\"}");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_luoguAwardMutex);
+            const auto cached = g_luoguAwardCache.find(id);
+            if (cached != g_luoguAwardCache.end()) {
+                g_bridge.sendToJs("{\"type\":\"luoguAwardInfo\",\"success\":true,"
+                    "\"id\":\"" + jsonEscape(id) + "\",\"ccfLevel\":" +
+                    std::to_string(cached->second.ccfLevel) + ",\"hasAwards\":" +
+                    (cached->second.hasAwards ? "true}" : "false}"));
+                return;
+            }
+            if (!g_luoguAwardPending.insert(id).second) return;
+        }
+        std::thread([id] {
+            LuoguAwardInfo info;
+            std::string failureReason;
+            const bool success = fetchLuoguAwardInfo(id, info, failureReason);
+            {
+                std::lock_guard<std::mutex> lock(g_luoguAwardMutex);
+                g_luoguAwardPending.erase(id);
+                if (success) g_luoguAwardCache[id] = info;
+            }
+            if (!success) {
+                printf("[luogu] award profile lookup failed for %s: %s\n",
+                       id.c_str(), failureReason.c_str());
+                fflush(stdout);
+                g_bridge.sendToJs("{\"type\":\"luoguAwardInfo\",\"success\":false,"
+                    "\"id\":\"" + jsonEscape(id) + "\",\"message\":\"" +
+                    jsonEscape(failureReason) + "\"}");
+                return;
+            }
+            g_bridge.sendToJs("{\"type\":\"luoguAwardInfo\",\"success\":true,"
+                "\"id\":\"" + jsonEscape(id) + "\",\"ccfLevel\":" +
+                std::to_string(info.ccfLevel) + ",\"hasAwards\":" +
+                (info.hasAwards ? "true}" : "false}"));
+        }).detach();
+        return;
+    }
     if (type == "setBubbleAppearance" || type == "sendBubbleAppearance") {
         const bool showCard = getBool(json, "showCard");
         const std::string textColor = getStr(json, "textColor");
+        const std::string bio = getStr(json, "bio");
         const bool cpoauthVerified = getBool(json, "cpoauthVerified");
         const std::string luoguId = cpoauthVerified ? getStr(json, "luoguId") : "";
-        if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) {
+        if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId) ||
+            !isValidProfileBio(bio)) {
             g_bridge.sendToJs("{\"type\":\"bubbleAppearanceFailed\"}");
             return;
         }
         if (type == "sendBubbleAppearance") {
-            sendBubbleAppearanceToPeer(getStr(json, "to"), showCard, textColor, luoguId);
+            sendBubbleAppearanceToPeer(getStr(json, "to"), showCard, textColor,
+                                       luoguId, bio);
         } else {
             std::vector<std::string> peers;
             {
@@ -5091,7 +5421,7 @@ static void handleJsMessage(const std::string& json) {
                 }
             }
             for (const auto& ip : peers) {
-                sendBubbleAppearanceToPeer(ip, showCard, textColor, luoguId);
+                sendBubbleAppearanceToPeer(ip, showCard, textColor, luoguId, bio);
             }
         }
         return;
@@ -5249,8 +5579,8 @@ static void handleJsMessage(const std::string& json) {
     }
     if (type == "manageGroup") {
         handleManageGroup(getStr(json, "action"), getStr(json, "groupId"),
-                          getStr(json, "name"), getStr(json, "memberIps"),
-                          getStr(json, "memberIp"));
+                          getStr(json, "name"), getStr(json, "description"),
+                          getStr(json, "memberIps"), getStr(json, "memberIp"));
         return;
     }
     if (type == "sendFileChunk") {
@@ -5316,6 +5646,11 @@ static void handleJsMessage(const std::string& json) {
         std::string to = getStr(json, "to");
         std::string text = getStr(json, "text");
         const std::string messageId = getStr(json, "messageId");
+        if (to.empty() || isLocalIp(to)) {
+            g_bridge.sendToJs("{\"type\":\"sendFailed\",\"messageId\":\"" +
+                jsonEscape(messageId) + "\",\"message\":\"不能给自己发送私聊\"}");
+            return;
+        }
         uint64_t sentAt = parseMessageTimestamp(getStr(json, "sentAt"));
         if (!sentAt) sentAt = currentTimestampMillis();
         const int versionRelation = nativePeerVersionRelation(to);
@@ -5406,6 +5741,40 @@ static void handleJsMessage(const std::string& json) {
         handleCreateGroup(name, invitees);
         return;
     }
+    if (type == "joinGroup") {
+        const std::string groupId = getStr(json, "groupId");
+        if (!isSafeFileId(groupId)) {
+            g_bridge.sendToJs("{\"type\":\"groupJoinSendFailed\",\"message\":\"群聊 ID 格式无效\"}");
+            return;
+        }
+        std::unordered_set<std::string> peers;
+        {
+            std::lock_guard<std::mutex> lock(g_peersMutex);
+            for (const auto& entry : g_sessions) {
+                if (entry.second && !isLocalIp(entry.second->ip) &&
+                    !isPeerBlocked(entry.second->ip)) peers.insert(entry.second->ip);
+            }
+        }
+        size_t sentCount = 0;
+        const std::string payload = "{\"version\":\"" +
+            std::string(LANCHAT_VERSION) + "\",\"groupId\":\"" +
+            jsonEscape(groupId) + "\"}";
+        for (const auto& ip : peers) {
+            if (sendEncryptedToIp(ip, 0x25, payload)) ++sentCount;
+        }
+        if (!sentCount) {
+            g_bridge.sendToJs("{\"type\":\"groupJoinSendFailed\",\"message\":\"没有可联系的在线设备；请先连接群主或群成员\"}");
+        } else {
+            g_bridge.sendToJs("{\"type\":\"groupJoinPending\",\"groupId\":\"" +
+                jsonEscape(groupId) + "\"}");
+        }
+        return;
+    }
+    if (type == "answerGroupJoin") {
+        answerGroupJoinRequest(getStr(json, "groupId"), getStr(json, "requester"),
+                               getBool(json, "accepted"));
+        return;
+    }
     if (type == "respondInvite") {
         std::string inviteId = getStr(json, "inviteId");
         bool accept = getBool(json, "accept");
@@ -5482,10 +5851,11 @@ static bool persistGroups() {
         fflush(stdout);
         return false;
     }
-    out << "LANCHAT_GROUPS_V1\n" << groups.size() << '\n';
+    out << "LANCHAT_GROUPS_V2\n" << groups.size() << '\n';
     for (const auto& group : groups) {
         out << std::quoted(group.groupId) << ' '
             << std::quoted(group.name) << ' '
+            << std::quoted(group.description) << ' '
             << std::quoted(group.owner) << ' '
             << group.isOwner << ' ' << group.epoch << ' '
             << group.members.size();
@@ -5523,25 +5893,34 @@ static bool loadGroups() {
 
     std::string magic;
     size_t count = 0;
-    if (!(in >> magic >> count) || magic != "LANCHAT_GROUPS_V1" || count > 10000) {
+    if (!(in >> magic >> count) ||
+        (magic != "LANCHAT_GROUPS_V1" && magic != "LANCHAT_GROUPS_V2") ||
+        count > 10000) {
         printf("[groups] persistence file has an invalid header\n");
         fflush(stdout);
         return false;
     }
+    const bool hasDescription = magic == "LANCHAT_GROUPS_V2";
 
     std::unordered_map<std::string, Group> restored;
     for (size_t i = 0; i < count; ++i) {
         Group group;
         bool wasOwner = false;
         size_t memberCount = 0;
-        if (!(in >> std::quoted(group.groupId) >> std::quoted(group.name) >>
-              std::quoted(group.owner) >> wasOwner >> group.epoch >> memberCount) ||
+        if (!(in >> std::quoted(group.groupId) >> std::quoted(group.name)) ||
+            (hasDescription && !(in >> std::quoted(group.description))) ||
+            !(in >> std::quoted(group.owner) >> wasOwner >> group.epoch >> memberCount) ||
             group.groupId.empty() || group.name.empty() || memberCount > 256) {
             printf("[groups] persistence file contains an invalid group record\n");
             fflush(stdout);
             return false;
         }
         group.name = sanitizeGroupName(group.name);
+        if (!isValidProfileBio(group.description)) {
+            printf("[groups] persistence file contains an invalid group description\n");
+            fflush(stdout);
+            return false;
+        }
         group.isOwner = wasOwner && isLocalIp(group.owner);
         for (size_t member = 0; member < memberCount; ++member) {
             std::string ip;
