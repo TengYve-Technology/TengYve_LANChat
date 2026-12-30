@@ -1,9 +1,9 @@
 # Replacing FFmpeg
 
 LANChat uses FFmpeg to transcode custom chat-bubble videos to H.264/MP4. It
-scales video to fit within 720 × 720, limits it to 24 fps, removes audio, and
-tries progressively lower bitrates when necessary. The saved and synchronized
-video must be no larger than 8 MiB.
+scales video to fit within 960 × 960, limits it to 30 fps, removes audio, and
+chooses a bitrate based on the encoded duration. It tries lower bitrates if
+needed to keep the saved and synchronized video under 8 MiB.
 
 ## FFmpeg lookup
 
@@ -51,8 +51,9 @@ directly beside `lanchat.exe`, or add its `bin` directory to `PATH`.
    does not send the original video.
 
 Video inputs are limited to 30 MB and 60 seconds. The encoded result is capped
-at 8 MiB. For videos longer than 17 seconds, playback uses the first 7 seconds
-followed by the final 10 seconds.
+at 8 MiB. For videos longer than 17 seconds, FFmpeg encodes the first 7 seconds
+followed by the final 10 seconds, rather than spending the size budget on
+content that playback skips.
 
 ## License note
 

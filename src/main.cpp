@@ -297,6 +297,7 @@ int main() {
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -319,6 +320,10 @@ static std::unordered_map<std::string, std::chrono::steady_clock::time_point>
 struct PeerSession {
     SOCKET sock = INVALID_SOCKET;
     std::string ip;
+    std::string name;
+    std::string id;
+    std::string version;
+    int port = 45679;
     std::array<unsigned char, crypto_ns::KEY_BYTES> rxKey{};
     std::array<unsigned char, crypto_ns::KEY_BYTES> txKey{};
 };
@@ -332,6 +337,8 @@ static std::atomic<HWND> g_hwnd{nullptr};
 static std::atomic<bool> g_appLocked{false};
 static std::atomic<bool> g_appLockEnabled{false};
 static std::atomic<bool> g_networkStarted{false};
+static std::atomic<int> g_pendingDiscoveryConnects{0};
+static constexpr int MAX_PENDING_DISCOVERY_CONNECTS = 4;
 static bool g_appLockConfigError = false;
 static std::string g_appLockHash;
 static std::mutex g_historyPersistMutex;
@@ -2601,12 +2608,20 @@ static std::string buildStateJson() {
     auto devices = discovery_ns::get_devices();
     auto ips = getLocalIps();
     std::unordered_set<std::string> connectedIps;
+    std::vector<std::shared_ptr<PeerSession>> connectedSessions;
     {
         std::lock_guard<std::mutex> lk(g_peersMutex);
         for (const auto& entry : g_sessions) {
-            if (entry.second) connectedIps.insert(entry.second->ip);
+            if (!entry.second) continue;
+            connectedIps.insert(entry.second->ip);
+            connectedSessions.push_back(entry.second);
         }
     }
+    std::sort(connectedSessions.begin(), connectedSessions.end(),
+        [](const auto& left, const auto& right) {
+            if (left->ip != right->ip) return left->ip < right->ip;
+            return left->name.empty() && !right->name.empty();
+        });
     std::string displayName;
     {
         displayName = discovery_ns::get_name();
@@ -2620,15 +2635,29 @@ static std::string buildStateJson() {
     }
     std::string onlineJson;
     bool firstOnline = true;
-    for (const auto& d : devices) {
-        if (connectedIps.find(d.ip) == connectedIps.end()) continue;
+    std::unordered_set<std::string> emittedOnlineIps;
+    auto appendOnlinePeer = [&](const std::string& ip, const std::string& name,
+                                int port, const std::string& id,
+                                const std::string& version) {
         if (!firstOnline) onlineJson += ",";
         firstOnline = false;
-        onlineJson += "{\"ip\":\"" + jsonEscape(d.ip) +
-                      "\",\"name\":\"" + jsonEscape(d.name) +
-                      "\",\"port\":" + std::to_string(d.port) +
-                      ",\"id\":\"" + jsonEscape(d.id) +
-                      "\",\"version\":\"" + jsonEscape(d.version) + "\"}";
+        onlineJson += "{\"ip\":\"" + jsonEscape(ip) +
+                      "\",\"name\":\"" + jsonEscape(name) +
+                      "\",\"port\":" + std::to_string(port) +
+                      ",\"id\":\"" + jsonEscape(id) +
+                      "\",\"version\":\"" + jsonEscape(version) + "\"}";
+    };
+    for (const auto& d : devices) {
+        if (connectedIps.find(d.ip) == connectedIps.end() ||
+            !emittedOnlineIps.insert(d.ip).second) continue;
+        appendOnlinePeer(d.ip, d.name, d.port, d.id, d.version);
+    }
+    for (const auto& session : connectedSessions) {
+        if (!emittedOnlineIps.insert(session->ip).second) continue;
+        appendOnlinePeer(session->ip,
+            session->name.empty() ? session->ip : session->name,
+            session->port, session->id.empty() ? session->ip : session->id,
+            session->version);
     }
     std::string groupsJson;
     {
@@ -3318,8 +3347,14 @@ static std::wstring quoteProcessArgument(const std::wstring& argument) {
 static bool compressBubbleProfileVideo(
     const std::string& inputExtension,
     const std::vector<unsigned char>& inputBytes,
+    uint64_t durationMs,
     std::vector<unsigned char>& outputBytes,
     std::string& failureReason) {
+    if (durationMs == 0 || durationMs > 60000) {
+        failureReason = "气泡视频时长无效或超过 1 分钟";
+        return false;
+    }
+
     const auto ffmpegPath = findBubbleFfmpegExecutable();
     if (ffmpegPath.empty()) {
         failureReason = "找不到 FFmpeg；请将 FFmpeg 放在程序目录或加入 PATH";
@@ -3354,17 +3389,48 @@ static bool compressBubbleProfileVideo(
         }
     }
 
-    for (const int videoBitrate : {1000000, 900000, 800000}) {
+    const uint64_t encodedDurationMs = std::min<uint64_t>(durationMs, 17000);
+    const uint64_t bitrateBudget =
+        (BUBBLE_PROFILE_VIDEO_OUTPUT_MAX_BYTES - 256 * 1024) * 8;
+    const int primaryBitrate = static_cast<int>(std::min<uint64_t>(
+        8000000, bitrateBudget * 1000 / encodedDurationMs));
+    const std::array<int, 3> videoBitrates{
+        primaryBitrate, primaryBitrate * 9 / 10, primaryBitrate * 8 / 10};
+    const auto formatDuration = [](uint64_t millis) {
+        std::wstring result = std::to_wstring(millis / 1000) + L".";
+        const uint64_t fraction = millis % 1000;
+        if (fraction < 100) result += L"0";
+        if (fraction < 10) result += L"0";
+        result += std::to_wstring(fraction);
+        return result;
+    };
+    const std::wstring scaleAndFrameRate =
+        L"scale=960:960:force_original_aspect_ratio=decrease:"
+        L"force_divisible_by=2,fps=30";
+    std::wstring filterArgument;
+    std::wstring mapArgument;
+    if (durationMs > 17000) {
+        const std::wstring filter =
+            L"[0:v]setpts=PTS-STARTPTS,split=2[headsrc][tailsrc];"
+            L"[headsrc]trim=start=0:duration=7,setpts=PTS-STARTPTS[head];"
+            L"[tailsrc]trim=start=" + formatDuration(durationMs - 10000) +
+            L":duration=10,setpts=PTS-STARTPTS[tail];"
+            L"[head][tail]concat=n=2:v=1:a=0," + scaleAndFrameRate + L"[outv]";
+        filterArgument = L" -filter_complex " + quoteProcessArgument(filter);
+        mapArgument = L" -map " + quoteProcessArgument(L"[outv]");
+    } else {
+        filterArgument = L" -vf " + quoteProcessArgument(scaleAndFrameRate);
+        mapArgument = L" -map 0:v:0 -t " + formatDuration(encodedDurationMs);
+    }
+
+    for (const int videoBitrate : videoBitrates) {
         std::filesystem::remove(outputPath, error);
         error.clear();
         std::wstring commandLine = quoteProcessArgument(ffmpegPath.wstring()) +
             L" -hide_banner -loglevel error -nostdin -y -i " +
-            quoteProcessArgument(inputPath.wstring()) +
-            L" -map 0:v:0 -an -t 60 -vf " +
-            quoteProcessArgument(
-                L"scale=720:720:force_original_aspect_ratio=decrease:"
-                L"force_divisible_by=2,fps=24") +
-            L" -c:v libx264 -preset veryfast -tune fastdecode"
+            quoteProcessArgument(inputPath.wstring()) + filterArgument +
+            mapArgument + L" -an" +
+            L" -c:v libx264 -preset veryfast"
             L" -profile:v high -level 3.1 -b:v " +
             std::to_wstring(videoBitrate) + L" -maxrate " +
             std::to_wstring(videoBitrate) + L" -bufsize " +
@@ -4569,10 +4635,26 @@ static void readerLoop(std::shared_ptr<PeerSession> session) {
 }
 
 static void registerSession(SOCKET s, const std::string& ip,
-                            const crypto_ns::SessionKeys& keys) {
+                            const crypto_ns::SessionKeys& keys,
+                            const discovery_ns::Device* discovered = nullptr) {
     auto session = std::make_shared<PeerSession>();
     session->sock = s;
     session->ip = ip;
+    if (discovered && discovered->ip == ip) {
+        session->name = discovered->name;
+        session->id = discovered->id;
+        session->version = discovered->version;
+        session->port = discovered->port;
+    } else {
+        for (const auto& device : discovery_ns::get_devices()) {
+            if (device.ip != ip) continue;
+            session->name = device.name;
+            session->id = device.id;
+            session->version = device.version;
+            session->port = device.port;
+            break;
+        }
+    }
     session->rxKey = keys.rxKey;
     session->txKey = keys.txKey;
     {
@@ -5110,6 +5192,13 @@ static void handleJsMessage(const std::string& json) {
     if (type == "setBubbleProfile") {
         const std::string extension = getStr(json, "extension");
         std::string encodedData = getStr(json, "data");
+        uint64_t durationMs = 0;
+        if ((extension == "mp4" || extension == "webm") &&
+            (!parseUnsigned(getStr(json, "durationMs"), durationMs) ||
+             durationMs == 0 || durationMs > 60000)) {
+            g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"气泡视频时长无效或超过 1 分钟\"}");
+            return;
+        }
         const size_t maximumInputBytes = bubbleProfileInputMaximumBytes(extension);
         const size_t maximumEncodedSize = ((maximumInputBytes + 2) / 3) * 4;
         if (!isBubbleProfileExtension(extension) || encodedData.empty() ||
@@ -5117,7 +5206,7 @@ static void handleJsMessage(const std::string& json) {
             g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"气泡文件无效或超过大小限制\"}");
             return;
         }
-        std::thread([extension, encoded = std::move(encodedData)]() mutable {
+        std::thread([extension, durationMs, encoded = std::move(encodedData)]() mutable {
             std::vector<unsigned char> bytes;
             if (!decodeBase64(encoded, bytes) || bytes.empty() ||
                 bytes.size() > bubbleProfileInputMaximumBytes(extension) ||
@@ -5130,7 +5219,7 @@ static void handleJsMessage(const std::string& json) {
                 std::vector<unsigned char> compressedBytes;
                 std::string failureReason;
                 if (!compressBubbleProfileVideo(
-                        extension, bytes, compressedBytes, failureReason)) {
+                        extension, bytes, durationMs, compressedBytes, failureReason)) {
                     g_bridge.sendToJs("{\"type\":\"bubbleProfileFailed\",\"message\":\"" +
                         jsonEscape(failureReason) + "\"}");
                     return;
@@ -5818,6 +5907,124 @@ static bool startNetworking() {
     return true;
 }
 
+static void connectDiscoveredDevice(discovery_ns::Device device) {
+    struct PendingConnectGuard {
+        ~PendingConnectGuard() { g_pendingDiscoveryConnects.fetch_sub(1); }
+    } pendingConnectGuard;
+    if (!g_running.load() || !g_networkStarted.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_peersMutex);
+        for (const auto& peer : g_peers) {
+            if (peer.second == device.ip) return;
+        }
+    }
+
+    SOCKET connection = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (connection == INVALID_SOCKET) {
+        printf("[connect] socket for %s failed: %d\n",
+               device.ip.c_str(), WSAGetLastError());
+        fflush(stdout);
+        return;
+    }
+    sockaddr_in destination{};
+    destination.sin_family = AF_INET;
+    destination.sin_port = htons(static_cast<u_short>(device.port));
+    if (inet_pton(AF_INET, device.ip.c_str(), &destination.sin_addr) != 1) {
+        closesocket(connection);
+        return;
+    }
+
+    u_long nonblocking = 1;
+    if (ioctlsocket(connection, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(connection);
+        printf("[connect] nonblocking setup for %s failed: %d\n",
+               device.ip.c_str(), error);
+        fflush(stdout);
+        return;
+    }
+    int connectionError = 0;
+    if (connect(connection, reinterpret_cast<sockaddr*>(&destination),
+                sizeof(destination)) == SOCKET_ERROR) {
+        connectionError = WSAGetLastError();
+        if (connectionError == WSAEWOULDBLOCK ||
+            connectionError == WSAEINPROGRESS) {
+            fd_set writable;
+            FD_ZERO(&writable);
+            FD_SET(connection, &writable);
+            timeval timeout{0, 500000};
+            const int ready = select(0, nullptr, &writable, nullptr, &timeout);
+            if (ready <= 0) {
+                connectionError = ready == 0 ? WSAETIMEDOUT : WSAGetLastError();
+            } else {
+                int socketError = 0;
+                int socketErrorLength = sizeof(socketError);
+                connectionError = getsockopt(
+                    connection, SOL_SOCKET, SO_ERROR,
+                    reinterpret_cast<char*>(&socketError), &socketErrorLength) ==
+                    SOCKET_ERROR ? WSAGetLastError() : socketError;
+            }
+        }
+    }
+    if (connectionError != 0) {
+        closesocket(connection);
+        printf("[connect] %s:%d failed: %d\n",
+               device.ip.c_str(), device.port, connectionError);
+        fflush(stdout);
+        return;
+    }
+    u_long blocking = 0;
+    if (ioctlsocket(connection, FIONBIO, &blocking) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(connection);
+        printf("[connect] blocking setup for %s failed: %d\n",
+               device.ip.c_str(), error);
+        fflush(stdout);
+        return;
+    }
+    const DWORD ioTimeout = 3000;
+    if (setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char*>(&ioTimeout),
+                   sizeof(ioTimeout)) == SOCKET_ERROR ||
+        setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO,
+                   reinterpret_cast<const char*>(&ioTimeout),
+                   sizeof(ioTimeout)) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(connection);
+        printf("[connect] timeout setup for %s failed: %d\n",
+               device.ip.c_str(), error);
+        fflush(stdout);
+        return;
+    }
+
+    printf("[connect] %s:%d ok\n", device.ip.c_str(), device.port);
+    fflush(stdout);
+    crypto_ns::SessionKeys keys;
+    if (!doHandshake(connection, false, keys)) {
+        printf("[handshake] outgoing session to %s failed\n", device.ip.c_str());
+        fflush(stdout);
+        closesocket(connection);
+        return;
+    }
+    const DWORD noReceiveTimeout = 0;
+    if (setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char*>(&noReceiveTimeout),
+                   sizeof(noReceiveTimeout)) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(connection);
+        printf("[connect] receive timeout reset for %s failed: %d\n",
+               device.ip.c_str(), error);
+        fflush(stdout);
+        return;
+    }
+    if (!g_running.load() || !g_networkStarted.load()) {
+        closesocket(connection);
+        return;
+    }
+    registerSession(connection, device.ip, keys, &device);
+    pushStateToJs();
+}
+
 // ---------- 主函数（启动器） ----------
 static bool acquireSingleInstance() {
     static constexpr wchar_t MUTEX_NAME[] = L"Global\\TengYve.LANChat.SingleInstance.v1";
@@ -5929,49 +6136,30 @@ static int runApplication() {
                     }
                 }
                 if (alreadyConnected) continue;
+                if (g_pendingDiscoveryConnects.load() >=
+                    MAX_PENDING_DISCOVERY_CONNECTS) continue;
                 lastTry[d.id] = now;
-
-                printf("[discovery] new device %s (%s:%d)\n",
-                       d.name.c_str(), d.ip.c_str(), d.port);
-                fflush(stdout);
-
-                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                if (s == INVALID_SOCKET) {
-                    printf("[connect] socket for %s failed: %d\n", d.ip.c_str(), WSAGetLastError());
+                g_pendingDiscoveryConnects.fetch_add(1);
+                std::thread worker;
+                try {
+                    worker = std::thread(connectDiscoveredDevice, d);
+                } catch (const std::system_error& error) {
+                    g_pendingDiscoveryConnects.fetch_sub(1);
+                    printf("[connect] worker creation failed: %s\n", error.what());
                     fflush(stdout);
                     continue;
                 }
-                sockaddr_in dst{};
-                dst.sin_family = AF_INET;
-                dst.sin_port = htons(static_cast<u_short>(d.port));
-                inet_pton(AF_INET, d.ip.c_str(), &dst.sin_addr);
-
-                if (connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0) {
-                    printf("[connect] %s:%d ok\n", d.ip.c_str(), d.port);
-                    fflush(stdout);
-                    crypto_ns::SessionKeys keys;
-                    if (!doHandshake(s, /*isServer=*/false, keys)) {
-                        printf("[handshake] outgoing session to %s failed\n", d.ip.c_str());
-                        fflush(stdout);
-                        closesocket(s);
-                        continue;
-                    }
-                    registerSession(s, d.ip, keys);
-                    pushStateToJs();
-                } else {
-                    printf("[connect] %s:%d failed: %d\n",
-                           d.ip.c_str(), d.port, WSAGetLastError());
-                    fflush(stdout);
-                    closesocket(s);
-                }
+                worker.detach();
             }
             pushStateToJs();
         }
 
-        Sleep(16);
+        MsgWaitForMultipleObjectsEx(
+            0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 
     g_running.store(false);
+    while (g_pendingDiscoveryConnects.load() > 0) Sleep(10);
     if (g_networkStarted.exchange(false)) {
         discovery_ns::set_listening(false);
         discovery_ns::stop();

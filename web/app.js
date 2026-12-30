@@ -906,18 +906,28 @@ function renderBubbleProfilePreview() {
   addBubbleMedia(preview, path);
   preview.dataset.bubbleVersion = version;
 }
-function refreshBubbleContrast() {
+const bubbleContrastRefreshInterval = 5000;
+function refreshBubbleContrast(animateOnly = false) {
   const paths = new Set();
+  const animatedPaths = new Set();
   for (const message of document.querySelectorAll(".msg.has-bubble-media")) {
     const path = message.dataset.bubblePath;
-    if (!path || paths.has(path)) continue;
+    if (!path) continue;
+    const isAnimated = message.dataset.animateBubbleVideo === "true" &&
+      (/\.(mp4|webm)$/i.test(path) || isPotentiallyAnimatedBubbleImage(path));
+    if (isAnimated) animatedPaths.add(path);
+    if ((animateOnly && !isAnimated) || paths.has(path)) continue;
     paths.add(path);
     const media = message.querySelector(".bubble-media-tail img, .bubble-media-tail video") ||
       message.querySelector(".bubble-media-full");
     if (media) sampleBubbleBackground(message, media, path);
   }
   if (bubbleSampleTimer) clearInterval(bubbleSampleTimer);
-  bubbleSampleTimer = paths.size ? window.setInterval(refreshBubbleContrast, 1200) : 0;
+  bubbleSampleTimer = animatedPaths.size
+    ? window.setInterval(
+      () => refreshBubbleContrast(true), bubbleContrastRefreshInterval
+    )
+    : 0;
 }
 function setBubbleStatus(text) {
   $("bubble-profile-status").textContent = text;
@@ -1397,11 +1407,12 @@ function renderChat() {
   $("btn-peer-block").textContent = peerBlocked ? "取消拉黑" : "拉黑";
   $("btn-peer-block").disabled = pendingPeerBlockChanges.has(state.currentChat.id);
   $("btn-attach").disabled = !peerOnline || peerBlocked;
-  $("input").disabled = !peerOnline || peerBlocked;
+  $("input").disabled = peerBlocked;
   $("send").disabled = !peerOnline || peerBlocked;
   $("input").placeholder = peerBlocked ? "已拉黑此设备"
     : newerPeer ? "对方版本较新，发送后会提示手动更新"
-    : peerOnline ? "输入消息...（支持 Markdown / KaTeX）" : "对方离线，暂时无法发送";
+    : peerOnline ? "输入消息...（支持 Markdown / KaTeX）"
+    : "对方离线，可以先编辑；上线后发送";
   updateMessageCounter();
   header.textContent =
     (isGroup ? "群聊 · " : "私聊 · ") +
@@ -2257,6 +2268,7 @@ $("bubble-profile-file").addEventListener("change", async event => {
   try {
     let extension = ext === "jpeg" ? "jpg" : ext === "apng" ? "png" : ext;
     let uploadFile = file;
+    let videoDurationMs = 0;
     if (supportedVideo) {
       try {
         const url = URL.createObjectURL(file);
@@ -2272,6 +2284,7 @@ $("bubble-profile-file").addEventListener("change", async event => {
               duration > MAX_BUBBLE_VIDEO_DURATION_SECONDS) {
             throw new Error("气泡视频必须在 1 分钟以内");
           }
+          videoDurationMs = Math.ceil(duration * 1000);
         } finally {
           URL.revokeObjectURL(url);
         }
@@ -2292,7 +2305,12 @@ $("bubble-profile-file").addEventListener("change", async event => {
         reader.readAsDataURL(uploadFile);
       });
       if (typeof dataUrl !== "string") throw new Error("无法读取气泡样式文件");
-      post({ type: "setBubbleProfile", extension, data: dataUrl.slice(dataUrl.indexOf(",") + 1) });
+      post({
+        type: "setBubbleProfile",
+        extension,
+        durationMs: String(videoDurationMs),
+        data: dataUrl.slice(dataUrl.indexOf(",") + 1)
+      });
       bubbleProfileUploadPendingNative = true;
     } catch (error) {
       bubbleProfileUploadPendingNative = false;
