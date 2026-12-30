@@ -119,7 +119,8 @@ function luoguAvatarUrl(value) {
 function luoguIdForPeer(ip) {
   return state.localIps.includes(ip)
     ? ownLuoguId
-    : remoteBubbleAppearances[ip]?.luoguId || "";
+    : remoteBubbleAppearances[ip]?.cpoauthVerified === true
+      ? remoteBubbleAppearances[ip].luoguId || "" : "";
 }
 function createLuoguAvatar(value, className, label) {
   const url = luoguAvatarUrl(value);
@@ -133,22 +134,24 @@ function createLuoguAvatar(value, className, label) {
   image.addEventListener("error", () => image.remove(), { once: true });
   return image;
 }
-let ownLuoguId = localStorage.getItem("lanchat.luoguId") || "";
+localStorage.removeItem("lanchat.luoguId");
+localStorage.removeItem("lanchat.luoguName");
+let ownLuoguId = localStorage.getItem("lanchat.cpoauthLuoguId") || "";
 if (!validLuoguId(ownLuoguId)) ownLuoguId = "";
-let ownLuoguName = localStorage.getItem("lanchat.luoguName") || "";
-let validatedLuoguProfile = null;
-let luoguProfileRequestSequence = 0;
-let activeLuoguProfileRequestId = "";
-let luoguProfileRequestTimer = 0;
-let luoguSettingsSavePending = false;
+let ownLuoguName = localStorage.getItem("lanchat.cpoauthLuoguName") || "";
 const ownBubbleAppearance = { showCard: true, textColor: "#ffffff" };
 let settingsBubbleAppearanceOriginal = { ...ownBubbleAppearance };
-let settingsLuoguIdOriginal = ownLuoguId;
 let remoteBubbleAppearances = {};
 try {
   const savedAppearance = JSON.parse(localStorage.getItem("lanchat.remoteBubbleAppearances") || "{}");
   if (savedAppearance && typeof savedAppearance === "object" && !Array.isArray(savedAppearance)) {
     remoteBubbleAppearances = savedAppearance;
+    for (const appearance of Object.values(remoteBubbleAppearances)) {
+      if (appearance && typeof appearance === "object") {
+        appearance.cpoauthVerified = false;
+        appearance.luoguId = "";
+      }
+    }
   }
 } catch (error) {
   console.error("Could not restore shared chat bubble settings:", error);
@@ -529,6 +532,9 @@ const bubbleMediaResizeObserver = new ResizeObserver(entries => {
 function bubblePathForMessage(message) {
   return message.me ? ownBubblePath : remoteBubblePaths[message.from] || "";
 }
+function isPotentiallyAnimatedBubbleImage(path) {
+  return /\.(gif|apng|webp|avif)$/i.test(path);
+}
 function bubbleAppearanceForMessage(message) {
   if (message.classList.contains("me")) return ownBubbleAppearance;
   const appearance = remoteBubbleAppearances[message.dataset.senderIp];
@@ -566,11 +572,12 @@ function bubbleAppearancePayload() {
     showCard: ownBubbleAppearance.showCard,
     textColor: ownBubbleAppearance.textColor,
     luoguId: ownLuoguId,
+    cpoauthVerified: Boolean(ownLuoguId),
   };
 }
 function saveOwnBubbleAppearance() {
   localStorage.setItem("lanchat.ownBubbleAppearance", JSON.stringify(ownBubbleAppearance));
-  localStorage.setItem("lanchat.luoguId", ownLuoguId);
+  localStorage.setItem("lanchat.cpoauthLuoguId", ownLuoguId);
   post(bubbleAppearancePayload());
   applyBubbleAppearances();
 }
@@ -656,6 +663,9 @@ function waitForBubbleMedia(media) {
 function configureBubbleVideoLoop(video) {
   video.loop = Number.isFinite(video.duration) && video.duration <= 5;
 }
+function isBubbleVideoAnimated(message) {
+  return message.dataset.animateBubbleVideo !== "false";
+}
 function configureBubbleVideoPlayback(video) {
   configureBubbleVideoLoop(video);
   if (!Number.isFinite(video.duration) ||
@@ -701,6 +711,7 @@ async function setBubbleMediaSegments(message, isLong) {
   }
   const source = state.source;
   if (!source) return;
+  if (source instanceof HTMLVideoElement && !isBubbleVideoAnimated(message)) return;
   if (!isLong) {
     state.generation++;
     state.loading = false;
@@ -782,7 +793,7 @@ async function setBubbleMediaSegments(message, isLong) {
     if (state.generation === generation) state.loading = false;
   }
 }
-function addBubbleMedia(message, path) {
+function addBubbleMedia(message, path, animateMedia = true) {
   const url = bubbleAssetUrl(path);
   if (!url) {
     console.error("Invalid shared chat bubble path:", path);
@@ -790,6 +801,7 @@ function addBubbleMedia(message, path) {
   }
   message.classList.add("has-bubble-media");
   message.dataset.bubblePath = path;
+  message.dataset.animateBubbleVideo = String(animateMedia);
   const cachedStyle = bubbleStyleCache.get(path);
   if (cachedStyle) {
     applyBubbleStyleToMessage(message, cachedStyle);
@@ -816,21 +828,49 @@ function addBubbleMedia(message, path) {
         delete message.dataset.bubblePath;
         return;
       }
-      if (!message.classList.contains("bubble-long")) {
+      if (isBubbleVideoAnimated(message) && !message.classList.contains("bubble-long")) {
         configureBubbleVideoPlayback(media);
+      } else if (!isBubbleVideoAnimated(message)) {
+        media.pause();
+        media.currentTime = 0;
       }
     };
     media.onloadeddata = () => {
-      if (!message.classList.contains("bubble-long")) {
+      if (!isBubbleVideoAnimated(message)) {
+        media.pause();
+        if (media.currentTime !== 0) media.currentTime = 0;
+      } else if (!message.classList.contains("bubble-long")) {
         configureBubbleVideoPlayback(media);
+        media.play().catch(error => console.warn("Could not autoplay a chat bubble video:", error));
       }
       sampleBubbleBackground(message, media, path);
-      media.play().catch(error => console.warn("Could not autoplay a chat bubble video:", error));
     };
   } else {
     media.alt = "";
     media.draggable = false;
-    media.onload = () => sampleBubbleBackground(message, media, path);
+    media.onload = () => {
+      sampleBubbleBackground(message, media, path);
+      if (animateMedia || !isPotentiallyAnimatedBubbleImage(path)) return;
+      try {
+        const scale = Math.min(1, 720 / Math.max(media.naturalWidth, media.naturalHeight));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(media.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(media.naturalHeight * scale));
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("Canvas 2D context is unavailable");
+        context.drawImage(media, 0, 0, canvas.width, canvas.height);
+        const frozenImage = document.createElement("img");
+        frozenImage.className = "bubble-media-full";
+        frozenImage.alt = "";
+        frozenImage.draggable = false;
+        frozenImage.src = canvas.toDataURL("image/png");
+        media.replaceWith(frozenImage);
+        const mediaState = bubbleMediaStates.get(message);
+        if (mediaState) mediaState.source = frozenImage;
+      } catch (error) {
+        console.warn("Could not freeze an older animated chat bubble:", error);
+      }
+    };
   }
   media.onerror = () => {
     console.error("Could not load shared chat bubble media:", path);
@@ -1147,19 +1187,49 @@ function renderBlockedPeers() {
   }
 }
 
+function clearRenderedMessagesForElement(message) {
+  bubbleMediaResizeObserver.unobserve(message);
+  for (const media of message.querySelectorAll("video")) {
+    media.pause();
+    media.onloadeddata = null;
+    media.onloadedmetadata = null;
+    media.onerror = null;
+    media.removeAttribute("src");
+    media.load();
+  }
+}
 function clearRenderedMessages(container) {
   for (const message of container.querySelectorAll(".msg.has-bubble-media")) {
-    bubbleMediaResizeObserver.unobserve(message);
-    for (const media of message.querySelectorAll("video")) {
-      media.pause();
-      media.onloadeddata = null;
-      media.onloadedmetadata = null;
-      media.onerror = null;
-      media.removeAttribute("src");
-      media.load();
-    }
+    clearRenderedMessagesForElement(message);
   }
   container.replaceChildren();
+}
+
+const renderedMessageSnapshots = new WeakMap();
+function messageRenderSnapshot(message, index, group, bubblePath, animateMedia) {
+  const appearance = message.me
+    ? ownBubbleAppearance : remoteBubbleAppearances[message.from];
+  return [
+    message.type, message.text, message.name, message.size, message.status,
+    message.savedPath, message.mimeType, message.previewData, message.retracted,
+    message.retractUntil, message.me, message.from, message.senderName,
+    message.receivedAt, message.sentAt,
+    message.me
+      ? (message.senderName || state.displayName || "我")
+      : peerName(message.from),
+    message.me ? ownLuoguId : luoguIdForPeer(message.from),
+    Boolean(group && message.from === group.owner),
+    bubblePath, bubblePath ? bubbleAssetVersion(bubblePath) : 0,
+    animateMedia,
+    appearance?.showCard !== false, appearance?.textColor || "",
+    Boolean(message.id && pendingMessageRetractions.has(message.id)),
+    historySelectionMode,
+    historySelectionMode && historySelectedIndexes.has(index),
+  ];
+}
+function sameMessageRenderSnapshot(first, second) {
+  return Boolean(first && second && first.length === second.length &&
+    first.every((value, index) => Object.is(value, second[index])));
 }
 
 function requestPeerBlockChange(ip, blocked) {
@@ -1283,6 +1353,8 @@ function renderChat() {
   const sub = $("chat-sub");
   const msgs = $("messages");
   const nextChatKey = chatKey(state.currentChat);
+  const chatChanged = lastRenderedChatKey !== nextChatKey;
+  if (chatChanged) clearRenderedMessages(msgs);
   if (lastRenderedChatKey !== null && lastRenderedChatKey !== nextChatKey) {
     historySelectionMode = false;
     historySelectedIndexes.clear();
@@ -1307,7 +1379,6 @@ function renderChat() {
     $("input").disabled = true;
     $("send").disabled = true;
     updateMessageCounter();
-    clearRenderedMessages(msgs);
     return;
   }
 
@@ -1340,17 +1411,55 @@ function renderChat() {
     ? `${state.currentChat.id} · 对方版本较新`
     : state.currentChat.id;
 
-  clearRenderedMessages(msgs);
   const renderedMessages = currentMessages();
   syncHistorySelectionToolbar(renderedMessages.length);
+  const group = state.currentChat.type === "group"
+    ? state.groups.find(item => item.groupId === state.currentChat.id) : null;
+  const latestAnimatedBubbleBySender = new Map();
+  for (const message of renderedMessages) {
+    const path = bubblePathForMessage(message);
+    if (!path || !/\.(mp4|webm)$/i.test(path) &&
+        !isPotentiallyAnimatedBubbleImage(path)) continue;
+    const senderKey = message.me ? "self" : (message.from || message.senderName || "unknown");
+    latestAnimatedBubbleBySender.set(senderKey, message.id);
+  }
+  const previousElements = new Set(msgs.querySelectorAll(".msg[data-render-key]"));
+  const previousByKey = new Map(
+    Array.from(previousElements, message => [message.dataset.renderKey, message])
+  );
+  const retainedElements = new Set();
+  let messagesChanged = chatChanged;
   for (let messageIndex = 0; messageIndex < renderedMessages.length; messageIndex++) {
     const m = renderedMessages[messageIndex];
+    const renderKey = m.id ? `id:${m.id}` : `index:${messageIndex}`;
+    const bubblePath = bubblePathForMessage(m);
+    const senderKey = m.me ? "self" : (m.from || m.senderName || "unknown");
+    const isPotentiallyAnimated = Boolean(bubblePath) &&
+      (/\.(mp4|webm)$/i.test(bubblePath) ||
+        isPotentiallyAnimatedBubbleImage(bubblePath));
+    const animateMedia = !isPotentiallyAnimated ||
+      latestAnimatedBubbleBySender.get(senderKey) === m.id;
+    const snapshot = messageRenderSnapshot(
+      m, messageIndex, group, bubblePath, animateMedia
+    );
+    const previous = previousByKey.get(renderKey);
+    if (previous && sameMessageRenderSnapshot(
+      renderedMessageSnapshots.get(previous), snapshot
+    )) {
+      const currentAtIndex = msgs.children[messageIndex] || null;
+      if (previous !== currentAtIndex) msgs.insertBefore(previous, currentAtIndex);
+      retainedElements.add(previous);
+      continue;
+    }
+
     const div = document.createElement("div");
+    div.dataset.renderKey = renderKey;
     div.className = "msg" + (m.me ? " me" : "") +
       (state.animatedMessageIds.has(m.id) ? " msg-enter" : "");
     if (m.from) div.dataset.senderIp = m.from;
-    const bubblePath = bubblePathForMessage(m);
-    if (bubblePath) addBubbleMedia(div, bubblePath);
+    if (bubblePath) {
+      addBubbleMedia(div, bubblePath, animateMedia);
+    }
     if (historySelectionMode) {
       div.classList.add("history-selectable");
       if (historySelectedIndexes.has(messageIndex)) div.classList.add("history-selected");
@@ -1374,86 +1483,95 @@ function renderChat() {
       content.appendChild(notice);
       const time = createMessageTimeElement(m);
       if (time) content.appendChild(time);
-      msgs.appendChild(div);
-      continue;
-    }
-    const meta = m.me ? (m.senderName || state.displayName || "我") : peerName(m.from);
-    const group = state.currentChat.type === "group"
-      ? state.groups.find(item => item.groupId === state.currentChat.id) : null;
-    const showOwnerBadge = Boolean(group && m.from === group.owner);
-    const addMeta = parent => {
-      const metaElement = document.createElement("div");
-      metaElement.className = "meta";
-      const avatar = createLuoguAvatar(
-        m.me ? ownLuoguId : luoguIdForPeer(m.from),
-        "msg-avatar",
-        `${meta} 的洛谷头像`
-      );
-      if (avatar) metaElement.appendChild(avatar);
-      const sender = document.createElement("span");
-      sender.textContent = meta;
-      metaElement.appendChild(sender);
-      if (showOwnerBadge) {
-        const ownerBadge = document.createElement("span");
-        ownerBadge.className = "owner-badge";
-        ownerBadge.textContent = "群主";
-        metaElement.appendChild(ownerBadge);
-      }
-      const time = createMessageTimeElement(m);
-      if (time) metaElement.appendChild(time);
-      parent.appendChild(metaElement);
-    };
-    if (m.type === "file") {
-      const size = formatFileSize(m.size || 0);
-      addMeta(content);
-
-      const fileDetails = document.createElement("div");
-      fileDetails.className = "file-message";
-      const imageSource = imageSourceForMessage(m);
-      if (imageSource) {
-        const image = document.createElement("img");
-        image.className = "file-image-thumb";
-        image.loading = "lazy";
-        image.decoding = "async";
-        image.alt = m.name;
-        image.src = imageSource;
-        image.addEventListener("error", () => image.remove(), { once: true });
-        fileDetails.appendChild(image);
-      }
-      const name = document.createElement("strong");
-      name.textContent = m.name;
-      const status = document.createElement("span");
-      status.textContent = `${size} · ${m.status || ""}`;
-      fileDetails.append(name, status);
-      if (m.savedPath) {
-        const savedPath = document.createElement("small");
-        savedPath.textContent = m.savedPath;
-        fileDetails.appendChild(savedPath);
-      }
-      content.appendChild(fileDetails);
     } else {
-      addMeta(content);
-      const text = document.createElement("div");
-      text.className = "markdown-body";
-      text.appendChild(renderMarkdown(m.text));
-      content.appendChild(text);
+      const meta = m.me ? (m.senderName || state.displayName || "我") : peerName(m.from);
+      const showOwnerBadge = Boolean(group && m.from === group.owner);
+      const addMeta = parent => {
+        const metaElement = document.createElement("div");
+        metaElement.className = "meta";
+        const avatar = createLuoguAvatar(
+          m.me ? ownLuoguId : luoguIdForPeer(m.from),
+          "msg-avatar",
+          `${meta} 的洛谷头像`
+        );
+        if (avatar) metaElement.appendChild(avatar);
+        const sender = document.createElement("span");
+        sender.textContent = meta;
+        metaElement.appendChild(sender);
+        if (showOwnerBadge) {
+          const ownerBadge = document.createElement("span");
+          ownerBadge.className = "owner-badge";
+          ownerBadge.textContent = "群主";
+          metaElement.appendChild(ownerBadge);
+        }
+        const time = createMessageTimeElement(m);
+        if (time) metaElement.appendChild(time);
+        parent.appendChild(metaElement);
+      };
+      if (m.type === "file") {
+        const size = formatFileSize(m.size || 0);
+        addMeta(content);
+
+        const fileDetails = document.createElement("div");
+        fileDetails.className = "file-message";
+        const imageSource = imageSourceForMessage(m);
+        if (imageSource) {
+          const image = document.createElement("img");
+          image.className = "file-image-thumb";
+          image.loading = "lazy";
+          image.decoding = "async";
+          image.alt = m.name;
+          image.src = imageSource;
+          image.addEventListener("error", () => image.remove(), { once: true });
+          fileDetails.appendChild(image);
+        }
+        const name = document.createElement("strong");
+        name.textContent = m.name;
+        const status = document.createElement("span");
+        status.textContent = `${size} · ${m.status || ""}`;
+        fileDetails.append(name, status);
+        if (m.savedPath) {
+          const savedPath = document.createElement("small");
+          savedPath.textContent = m.savedPath;
+          fileDetails.appendChild(savedPath);
+        }
+        content.appendChild(fileDetails);
+      } else {
+        addMeta(content);
+        const text = document.createElement("div");
+        text.className = "markdown-body";
+        text.appendChild(renderMarkdown(m.text));
+        content.appendChild(text);
+      }
+      if (m.me && m.type !== "file" && m.id && m.retractUntil > Date.now()) {
+        const retract = document.createElement("button");
+        retract.className = "msg-retract";
+        retract.type = "button";
+        retract.textContent = "撤回";
+        retract.setAttribute("aria-label", "撤回这条消息");
+        retract.disabled = pendingMessageRetractions.has(m.id);
+        retract.addEventListener("click", () => requestMessageRetraction(state.currentChat, m.id, retract));
+        window.setTimeout(() => retract.remove(), Math.max(0, m.retractUntil - Date.now()));
+        content.appendChild(retract);
+      }
     }
-    if (m.me && m.type !== "file" && m.id && m.retractUntil > Date.now()) {
-      const retract = document.createElement("button");
-      retract.className = "msg-retract";
-      retract.type = "button";
-      retract.textContent = "撤回";
-      retract.setAttribute("aria-label", "撤回这条消息");
-      retract.disabled = pendingMessageRetractions.has(m.id);
-      retract.addEventListener("click", () => requestMessageRetraction(state.currentChat, m.id, retract));
-      window.setTimeout(() => retract.remove(), Math.max(0, m.retractUntil - Date.now()));
-      content.appendChild(retract);
+    renderedMessageSnapshots.set(div, snapshot);
+    const currentAtIndex = msgs.children[messageIndex] || null;
+    msgs.insertBefore(div, currentAtIndex);
+    retainedElements.add(div);
+    messagesChanged = true;
+  }
+  for (const message of previousElements) {
+    if (retainedElements.has(message)) continue;
+    if (message.classList.contains("has-bubble-media")) {
+      clearRenderedMessagesForElement(message);
     }
-    msgs.appendChild(div);
+    message.remove();
+    messagesChanged = true;
   }
   state.animatedMessageIds.clear();
-  refreshBubbleContrast();
-  msgs.scrollTop = msgs.scrollHeight;
+  if (messagesChanged) refreshBubbleContrast();
+  if (messagesChanged) msgs.scrollTop = msgs.scrollHeight;
 }
 
 function requestMessageRetraction(chat, messageId, button) {
@@ -1749,6 +1867,8 @@ $("btn-check-updates").addEventListener("click", () => {
   updateDownloadUrl = "";
   $("btn-open-update").hidden = true;
   $("btn-check-updates").disabled = true;
+  $("update-download-progress").hidden = true;
+  $("update-download-status").hidden = true;
   post({ type: "checkForUpdates" });
 });
 $("btn-open-update").addEventListener("click", () => {
@@ -2016,72 +2136,35 @@ $("btn-group-leave").onclick = async () => {
   }
 };
 
-function updateLuoguAvatarPreview() {
-  const input = $("settings-luogu-id");
+function updateCpoauthSettingsStatus() {
   const preview = $("settings-luogu-avatar");
   const status = $("settings-luogu-status");
-  const id = input.value.trim();
-  const useLuoguName = validLuoguId(id);
-  $("settings-name").disabled = useLuoguName;
-  $("btn-reset-name").disabled = useLuoguName;
+  $("settings-name").disabled = Boolean(ownLuoguId);
+  $("btn-reset-name").disabled = Boolean(ownLuoguId);
   preview.hidden = true;
   preview.removeAttribute("src");
-  if (!id) {
-    status.textContent = "填写洛谷用户 ID 后会同步其用户名和头像；使用洛谷用户名时不可编辑，清空 ID 可恢复自定义名称。";
-    validatedLuoguProfile = null;
+  if (!ownLuoguId) {
+    status.textContent = "尚未通过 CP OAuth 认证；普通洛谷用户 ID 不再接受为身份凭据。";
+    $("btn-cpoauth-disconnect").hidden = true;
     return;
   }
-  if (!validLuoguId(id)) {
-    status.textContent = "洛谷用户 ID 只能包含 1–12 位数字。";
-    validatedLuoguProfile = null;
-    return;
-  }
-  preview.src = luoguAvatarUrl(id);
+  preview.src = luoguAvatarUrl(ownLuoguId);
   preview.hidden = false;
-  if (validatedLuoguProfile?.id === id) {
-    $("settings-name").value = validatedLuoguProfile.name;
-    status.textContent = `已验证洛谷用户「${validatedLuoguProfile.name}」；保存后会同步用户名和头像。`;
-  } else {
-    status.textContent = `正在获取洛谷用户 ${id} 的用户名和头像…`;
-  }
+  $("btn-cpoauth-disconnect").hidden = false;
+  status.textContent = `已通过 CP OAuth 认证：洛谷用户「${ownLuoguName}」（ID ${ownLuoguId}）。`;
   preview.onerror = () => {
     preview.hidden = true;
-    status.textContent = "头像加载失败，请检查 ID 或网络连接。";
+    status.textContent = `已通过 CP OAuth 认证：洛谷用户「${ownLuoguName}」（ID ${ownLuoguId}）；头像加载失败。`;
   };
-}
-function requestLuoguProfile(id) {
-  if (!validLuoguId(id)) return;
-  const requestId = String(++luoguProfileRequestSequence);
-  activeLuoguProfileRequestId = requestId;
-  post({ type: "getLuoguProfile", id, requestId });
-}
-function setLuoguProfileStatus(text) {
-  $("settings-luogu-status").textContent = text;
-}
-function scheduleLuoguProfileLookup() {
-  if (luoguProfileRequestTimer) clearTimeout(luoguProfileRequestTimer);
-  luoguProfileRequestTimer = 0;
-  luoguSettingsSavePending = false;
-  validatedLuoguProfile = null;
-  const id = $("settings-luogu-id").value.trim();
-  updateLuoguAvatarPreview();
-  if (!validLuoguId(id)) return;
-  luoguProfileRequestTimer = window.setTimeout(() => {
-    luoguProfileRequestTimer = 0;
-    requestLuoguProfile(id);
-  }, 350);
 }
 function openSettings() {
   settingsBubbleAppearanceOriginal = { ...ownBubbleAppearance };
-  settingsLuoguIdOriginal = ownLuoguId;
-  validatedLuoguProfile = null;
   $("settings-name").value = state.displayName || ownLuoguName || "";
-  $("settings-luogu-id").value = ownLuoguId;
+  $("settings-cpoauth-client-secret").value = "";
   $("setting-bubble-card").checked = ownBubbleAppearance.showCard;
   $("setting-bubble-text-color").value = ownBubbleAppearance.textColor;
   $("setting-bubble-text-color").disabled = ownBubbleAppearance.showCard;
-  updateLuoguAvatarPreview();
-  if (validLuoguId(ownLuoguId)) requestLuoguProfile(ownLuoguId);
+  updateCpoauthSettingsStatus();
   $("setting-desktop-notifications").checked = desktopNotificationsEnabled;
   $("setting-notification-position").value = notificationPosition;
   settingsThemeOriginal = themePreference;
@@ -2107,7 +2190,30 @@ function openSettings() {
   post({ type: "getState" });
 }
 $("btn-settings").onclick = openSettings;
-$("settings-luogu-id").addEventListener("input", scheduleLuoguProfileLookup);
+$("btn-cpoauth-authorize").addEventListener("click", () => {
+  $("btn-cpoauth-authorize").disabled = true;
+  $("settings-luogu-status").textContent = "正在打开 LANChat 授权窗口…";
+  const clientSecret = $("settings-cpoauth-client-secret").value;
+  $("settings-cpoauth-client-secret").value = "";
+  post({ type: "startCpoauth", clientSecret });
+});
+$("btn-cpoauth-disconnect").addEventListener("click", () => {
+  ownLuoguId = "";
+  ownLuoguName = "";
+  localStorage.removeItem("lanchat.cpoauthLuoguId");
+  localStorage.removeItem("lanchat.cpoauthLuoguName");
+  state.displayName = localStorage.getItem("lanchat.customDisplayName") || machineDefaultName();
+  localStorage.setItem("lanchat.displayName", state.displayName);
+  $("settings-name").value = state.displayName;
+  $("settings-name").disabled = false;
+  $("btn-reset-name").disabled = false;
+  post({ type: "setProfile", name: state.displayName });
+  saveOwnBubbleAppearance();
+  updateCpoauthSettingsStatus();
+  renderSidebar();
+  renderChat();
+  toast("已解除 CP OAuth 账号关联");
+});
 $("setting-bubble-card").addEventListener("change", event => {
   ownBubbleAppearance.showCard = event.target.checked;
   $("setting-bubble-text-color").disabled = event.target.checked;
@@ -2208,16 +2314,12 @@ $("btn-clear-bubble-profile").onclick = () => {
 function restoreUncommittedBubbleSettings() {
   ownBubbleAppearance.showCard = settingsBubbleAppearanceOriginal.showCard;
   ownBubbleAppearance.textColor = settingsBubbleAppearanceOriginal.textColor;
-  ownLuoguId = settingsLuoguIdOriginal;
   applyBubbleAppearances();
   renderSidebar();
   renderChat();
 }
 $("btn-settings-cancel").onclick = () => {
-  luoguSettingsSavePending = false;
-  if (luoguProfileRequestTimer) clearTimeout(luoguProfileRequestTimer);
-  luoguProfileRequestTimer = 0;
-  activeLuoguProfileRequestId = "";
+  $("settings-cpoauth-client-secret").value = "";
   themePreference = settingsThemeOriginal;
   $("setting-theme").value = themePreference;
   applyTheme();
@@ -2227,10 +2329,7 @@ $("btn-settings-cancel").onclick = () => {
   $("dialog-settings").close();
 };
 $("dialog-settings").addEventListener("cancel", () => {
-  luoguSettingsSavePending = false;
-  if (luoguProfileRequestTimer) clearTimeout(luoguProfileRequestTimer);
-  luoguProfileRequestTimer = 0;
-  activeLuoguProfileRequestId = "";
+  $("settings-cpoauth-client-secret").value = "";
   themePreference = settingsThemeOriginal;
   applyTheme();
   refreshBubbleContrast();
@@ -2277,26 +2376,13 @@ $("btn-reset-name").onclick = () => {
   $("settings-name").value = machineDefaultName();
 };
 $("btn-settings-save").onclick = () => {
-  const luoguId = $("settings-luogu-id").value.trim();
-  if (validLuoguId(luoguId) && validatedLuoguProfile?.id !== luoguId) {
-    luoguSettingsSavePending = true;
-    if (luoguProfileRequestTimer) clearTimeout(luoguProfileRequestTimer);
-    luoguProfileRequestTimer = 0;
-    setLuoguProfileStatus("正在验证洛谷用户，验证成功后会自动保存…");
-    requestLuoguProfile(luoguId);
-    return;
-  }
   saveSettings();
 };
 function saveSettings() {
-  const name = $("settings-name").value;
+  $("settings-cpoauth-client-secret").value = "";
+  const name = ownLuoguId ? ownLuoguName : $("settings-name").value;
   if (!isValidDisplayName(name)) {
     toast("显示名仅允许中文和可见 ASCII 字符，不允许反斜杠、换行或不可见字符");
-    return;
-  }
-  const luoguId = $("settings-luogu-id").value.trim();
-  if (luoguId && !validLuoguId(luoguId)) {
-    toast("洛谷用户 ID 只能包含 1–12 位数字");
     return;
   }
   const targetLockEnabled = $("setting-app-lock").checked;
@@ -2333,12 +2419,10 @@ function saveSettings() {
   state.displayName = name;
   profileInitialized = true;
   localStorage.setItem("lanchat.displayName", name);
+  if (!ownLuoguId) localStorage.setItem("lanchat.customDisplayName", name);
   post({ type: "setProfile", name });
   ownBubbleAppearance.showCard = $("setting-bubble-card").checked;
   ownBubbleAppearance.textColor = $("setting-bubble-text-color").value;
-  ownLuoguId = luoguId;
-  ownLuoguName = luoguId ? validatedLuoguProfile.name : "";
-  localStorage.setItem("lanchat.luoguName", ownLuoguName);
   saveOwnBubbleAppearance();
   $("dialog-settings").close();
   renderSidebar();
@@ -2862,6 +2946,8 @@ function handleMessage(e) {
       break;
     case "updateCheckResult":
       $("btn-check-updates").disabled = false;
+      $("update-download-progress").hidden = true;
+      $("update-download-status").hidden = true;
       updateDownloadUrl = typeof msg.downloadUrl === "string" ? msg.downloadUrl : "";
       $("btn-open-update").hidden = !updateDownloadUrl;
       if (msg.currentVersion) {
@@ -2883,17 +2969,39 @@ function handleMessage(e) {
     case "updateDownloading":
       $("btn-check-updates").disabled = true;
       $("btn-open-update").hidden = true;
+      $("update-download-progress").hidden = false;
+      $("update-download-progress").value = 0;
+      $("update-download-status").hidden = false;
+      $("update-download-status").textContent = "正在连接更新服务器…";
       $("app-version").textContent =
         `当前版本：${state.version} · 正在下载并验证 ${msg.latestVersion}`;
       break;
+    case "updateDownloadProgress": {
+      const progress = $("update-download-progress");
+      const received = Number(msg.received) || 0;
+      const total = Number(msg.total) || 0;
+      const percent = Math.max(0, Math.min(100, Number(msg.percent) || 0));
+      progress.hidden = false;
+      progress.value = percent;
+      const amount = total
+        ? `${formatFileSize(received)} / ${formatFileSize(total)} (${percent}%)`
+        : `${formatFileSize(received)} downloaded`;
+      $("update-download-status").hidden = false;
+      $("update-download-status").textContent = `更新下载：${amount}`;
+      break;
+    }
     case "updateRestarting":
       $("btn-check-updates").disabled = true;
       $("btn-open-update").hidden = true;
+      $("update-download-progress").hidden = true;
+      $("update-download-status").hidden = true;
       $("app-version").textContent =
         `正在安装 ${msg.latestVersion}；主程序即将关闭并由更新程序重启`;
       break;
     case "updateInstallFailed":
       $("btn-check-updates").disabled = false;
+      $("update-download-progress").hidden = true;
+      $("update-download-status").hidden = true;
       updateDownloadUrl = typeof msg.downloadUrl === "string" ? msg.downloadUrl : "";
       $("btn-open-update").hidden = !updateDownloadUrl;
       $("app-version").textContent =
@@ -2935,28 +3043,33 @@ function handleMessage(e) {
     case "chatNotificationPreferenceFailed":
       toast("单个会话的通知设置失败");
       break;
-    case "luoguProfileResult":
-      if (msg.requestId !== activeLuoguProfileRequestId ||
-          !$("dialog-settings").open ||
-          msg.id !== $("settings-luogu-id").value.trim()) break;
-      if (!msg.success || typeof msg.name !== "string" ||
+    case "cpoauthResult":
+      $("btn-cpoauth-authorize").disabled = false;
+      if (msg.success !== true || !validLuoguId(msg.id) ||
           !isValidDisplayName(msg.name)) {
-        validatedLuoguProfile = null;
-        luoguSettingsSavePending = false;
-        const reason = msg.success
-          ? "洛谷用户名含 LANChat 不支持的字符，无法用作显示名"
-          : (msg.message || "无法读取洛谷用户资料");
-        setLuoguProfileStatus(reason);
+        const reason = msg.success === true
+          ? "CP OAuth 返回的洛谷账号信息无效"
+          : (msg.message || "CP OAuth 授权失败");
+        $("settings-luogu-status").textContent = reason;
         toast(reason);
         break;
       }
-      validatedLuoguProfile = { id: msg.id, name: msg.name };
-      $("settings-name").value = msg.name;
-      setLuoguProfileStatus(`已验证洛谷用户「${msg.name}」；保存后会同步用户名和头像。`);
-      if (luoguSettingsSavePending && $("dialog-settings").open) {
-        luoguSettingsSavePending = false;
-        saveSettings();
+      if (!ownLuoguId && isValidDisplayName(state.displayName)) {
+        localStorage.setItem("lanchat.customDisplayName", state.displayName);
       }
+      ownLuoguId = msg.id;
+      ownLuoguName = msg.name;
+      localStorage.setItem("lanchat.cpoauthLuoguId", ownLuoguId);
+      localStorage.setItem("lanchat.cpoauthLuoguName", ownLuoguName);
+      state.displayName = ownLuoguName;
+      localStorage.setItem("lanchat.displayName", ownLuoguName);
+      $("settings-name").value = ownLuoguName;
+      post({ type: "setProfile", name: ownLuoguName });
+      saveOwnBubbleAppearance();
+      updateCpoauthSettingsStatus();
+      renderSidebar();
+      renderChat();
+      toast(`已认证洛谷账号「${ownLuoguName}」`);
       break;
     case "bubbleProfileSaved":
       finishBubbleProfileUpload();
@@ -3010,7 +3123,9 @@ function handleMessage(e) {
           showCard: msg.showCard !== false,
           textColor: /^#[0-9a-f]{6}$/i.test(msg.textColor || "")
             ? msg.textColor : "#ffffff",
-          luoguId: validLuoguId(msg.luoguId) ? msg.luoguId : "",
+          cpoauthVerified: msg.cpoauthVerified === true,
+          luoguId: msg.cpoauthVerified === true && validLuoguId(msg.luoguId)
+            ? msg.luoguId : "",
         };
         localStorage.setItem("lanchat.remoteBubbleAppearances",
           JSON.stringify(remoteBubbleAppearances));

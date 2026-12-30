@@ -20,10 +20,3 @@ if errorlevel 1 (
   echo BUILD OK
 )
 pause
-
-del /q "*.dat"
-
-rmdir /s /q "webview_data"
-rmdir /s /q "webview_toasts"
-
-pause

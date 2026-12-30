@@ -192,13 +192,20 @@
         <span class="settings-hint">仅允许中文和可见 ASCII 字符（可含空格）；不允许特殊/不可见字符、换行和反斜杠；名称会广播给局域网设备</span>
         <button class="text-btn" id="btn-reset-name">重置</button>
       </div>
-      <label class="settings-label" for="settings-luogu-id">洛谷用户 ID（可选）</label>
+      <label class="settings-label">CP OAuth 客户端</label>
+      <div class="settings-hint">客户端 ID 已固定内置于 LANChat。</div>
+      <label class="settings-label" for="settings-cpoauth-client-secret">客户端密钥（仅 confidential client 需要）</label>
+      <input class="dialog-input" id="settings-cpoauth-client-secret" type="password"
+        autocomplete="new-password" spellcheck="false">
+      <div class="settings-hint">在 CP OAuth 客户端中将回调 URI 精确设为 http://127.0.0.1:45680/callback。桌面应用推荐 public client + PKCE（认证方式 none）；如设为 client_secret_post，可临时输入密钥，LANChat 不会保存它。</div>
+      <div class="settings-row">
+        <button class="tonal-mini" id="btn-cpoauth-authorize" type="button">使用 CP OAuth 登录</button>
+        <button class="text-btn" id="btn-cpoauth-disconnect" type="button" hidden>解除关联</button>
+      </div>
       <div class="luogu-profile-setting">
-        <input class="dialog-input" id="settings-luogu-id" type="text" inputmode="numeric"
-          maxlength="12" autocomplete="off" placeholder="例如：1">
         <img id="settings-luogu-avatar" alt="洛谷头像预览" hidden>
       </div>
-      <div class="settings-hint" id="settings-luogu-status">填写洛谷用户 ID 后会同步其用户名和头像；使用洛谷用户名时不可编辑，清空 ID 可恢复自定义名称。</div>
+      <div class="settings-hint" id="settings-luogu-status">仅允许通过 CP OAuth 绑定的洛谷账号；普通用户 ID 不会被用作身份凭据。桌面端使用 PKCE。</div>
       <label class="settings-label">本机 IP 地址</label>
       <div class="ip-box" id="settings-device-ip"></div>
       <label class="settings-label">黑名单</label>
@@ -277,6 +284,8 @@
       <div class="settings-hint">聊天记录持续保存在本机，并使用 Windows 用户数据保护加密；不设记录条数上限。</div>
       <label class="settings-label">应用更新</label>
       <div class="settings-hint" id="app-version">当前版本：加载中</div>
+      <progress id="update-download-progress" max="100" value="0" hidden></progress>
+      <div class="settings-hint" id="update-download-status" hidden></div>
       <button class="tonal-mini full-width" id="btn-check-updates" type="button">检查更新</button>
       <button class="tonal-mini full-width" id="btn-open-update" type="button" hidden>打开下载直链</button>
       <label class="notification-setting">

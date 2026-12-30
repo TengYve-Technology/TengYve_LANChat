@@ -289,6 +289,7 @@ int main() {
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <initializer_list>
 #include <limits>
@@ -335,6 +336,9 @@ static bool g_appLockConfigError = false;
 static std::string g_appLockHash;
 static std::mutex g_historyPersistMutex;
 static std::atomic<bool> g_updateCheckRunning{false};
+static std::atomic<bool> g_cpoauthRunning{false};
+static std::atomic<bool> g_cpoauthCancelled{false};
+static constexpr char CPOAUTH_CLIENT_ID[] = "b1f91ca0-ab2e-4ab2-abe9-23905eb26744";
 static SOCKET g_listenSock = INVALID_SOCKET;
 static std::thread g_acceptThread;
 
@@ -1248,7 +1252,8 @@ static std::string versionFromReleaseUrl(const std::string& url) {
 static bool httpGet(const std::string& url, size_t maxBytes,
                     std::vector<unsigned char>& output, DWORD& statusCode,
                     std::string* failureReason = nullptr,
-                    std::string* redirectUrl = nullptr) {
+                    std::string* redirectUrl = nullptr,
+                    const std::string* bearerToken = nullptr) {
     statusCode = 0;
     output.clear();
     if (failureReason) failureReason->clear();
@@ -1318,8 +1323,11 @@ static bool httpGet(const std::string& url, size_t maxBytes,
             return fail("WinHttpSetOption redirect policy", error);
         }
     }
-    const wchar_t* headers = L"Accept: application/json, text/plain, */*\r\n";
-    if (!WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
+    std::wstring headers = L"Accept: application/json, text/plain, */*\r\n";
+    if (bearerToken) {
+        headers += L"Authorization: Bearer " + utf8ToWide(*bearerToken) + L"\r\n";
+    }
+    if (!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1),
             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
         const DWORD error = GetLastError();
         WinHttpCloseHandle(request);
@@ -1395,6 +1403,355 @@ static bool httpGet(const std::string& url, size_t maxBytes,
     WinHttpCloseHandle(connection);
     WinHttpCloseHandle(session);
     return ok;
+}
+
+static std::string formUrlEncode(const std::string& value) {
+    static const char digits[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (unsigned char ch : value) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+            ch == '.' || ch == '~') {
+            encoded.push_back(static_cast<char>(ch));
+        } else if (ch == ' ') {
+            encoded.push_back('+');
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(digits[ch >> 4]);
+            encoded.push_back(digits[ch & 0x0f]);
+        }
+    }
+    return encoded;
+}
+
+static void clearSensitiveString(std::string& value) {
+    if (!value.empty()) SecureZeroMemory(value.data(), value.size());
+    value.clear();
+}
+
+static bool hexValue(char ch, unsigned char& value) {
+    if (ch >= '0' && ch <= '9') value = static_cast<unsigned char>(ch - '0');
+    else if (ch >= 'a' && ch <= 'f') value = static_cast<unsigned char>(ch - 'a' + 10);
+    else if (ch >= 'A' && ch <= 'F') value = static_cast<unsigned char>(ch - 'A' + 10);
+    else return false;
+    return true;
+}
+
+static std::string urlDecode(const std::string& value) {
+    std::string decoded;
+    decoded.reserve(value.size());
+    for (size_t index = 0; index < value.size(); ++index) {
+        if (value[index] == '+') {
+            decoded.push_back(' ');
+        } else if (value[index] == '%') {
+            unsigned char high = 0;
+            unsigned char low = 0;
+            if (index + 2 >= value.size() ||
+                !hexValue(value[index + 1], high) ||
+                !hexValue(value[index + 2], low)) return {};
+            decoded.push_back(static_cast<char>((high << 4) | low));
+            index += 2;
+        } else {
+            decoded.push_back(value[index]);
+        }
+    }
+    return decoded;
+}
+
+static std::unordered_map<std::string, std::string> parseUrlQuery(
+    const std::string& query) {
+    std::unordered_map<std::string, std::string> values;
+    size_t start = 0;
+    while (start <= query.size()) {
+        const size_t end = query.find('&', start);
+        const std::string part = query.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        const size_t separator = part.find('=');
+        const std::string key = urlDecode(part.substr(0, separator));
+        const std::string value = separator == std::string::npos
+            ? std::string() : urlDecode(part.substr(separator + 1));
+        if (!key.empty()) values[key] = value;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return values;
+}
+
+static std::string base64UrlEncode(const unsigned char* bytes, size_t length) {
+    const size_t capacity = sodium_base64_ENCODED_LEN(
+        length, sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+    std::vector<char> encoded(capacity);
+    sodium_bin2base64(encoded.data(), encoded.size(), bytes, length,
+                      sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+    return std::string(encoded.data());
+}
+
+static std::string randomOAuthValue(size_t byteCount) {
+    const std::vector<unsigned char> bytes = crypto_ns::randomBytes(byteCount);
+    return base64UrlEncode(bytes.data(), bytes.size());
+}
+
+static bool httpPostForm(const std::string& url, const std::string& form,
+                         std::vector<unsigned char>& output, DWORD& statusCode,
+                         std::string& failureReason) {
+    output.clear();
+    statusCode = 0;
+    failureReason.clear();
+    auto fail = [&](const char* stage, DWORD error) {
+        failureReason = std::string(stage) + " (WinHTTP " + std::to_string(error) + ")";
+        return false;
+    };
+    const std::wstring wideUrl = utf8ToWide(url);
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = static_cast<DWORD>(-1);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (wideUrl.empty() ||
+        !WinHttpCrackUrl(wideUrl.c_str(), static_cast<DWORD>(wideUrl.size()), 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.lpszHostName ||
+        !parts.dwHostNameLength) {
+        return fail("OAuth URL 无效", ERROR_INVALID_PARAMETER);
+    }
+
+    const std::wstring agent = std::wstring(L"LANChat/") + utf8ToWide(LANCHAT_VERSION);
+    HINTERNET session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return fail("WinHttpOpen", GetLastError());
+    if (!WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000)) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(session);
+        return fail("WinHttpSetTimeouts", error);
+    }
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    HINTERNET connection = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
+    if (!connection) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(session);
+        return fail("WinHttpConnect", error);
+    }
+    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    if (path.empty()) path = L"/";
+    HINTERNET request = WinHttpOpenRequest(connection, L"POST", path.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!request) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return fail("WinHttpOpenRequest", error);
+    }
+    const wchar_t* headers =
+        L"Accept: application/json\r\nContent-Type: application/x-www-form-urlencoded\r\n";
+    if (!WinHttpSendRequest(request, headers, static_cast<DWORD>(-1),
+            form.empty() ? WINHTTP_NO_REQUEST_DATA :
+                const_cast<char*>(form.data()),
+            static_cast<DWORD>(form.size()), static_cast<DWORD>(form.size()), 0) ||
+        !WinHttpReceiveResponse(request, nullptr)) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return fail("OAuth token 请求失败", error);
+    }
+    DWORD statusSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
+            WINHTTP_NO_HEADER_INDEX)) {
+        const DWORD error = GetLastError();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return fail("OAuth token 状态读取失败", error);
+    }
+
+    bool ok = true;
+    while (ok) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available)) {
+            failureReason = "读取 OAuth token 响应失败（WinHTTP " +
+                std::to_string(GetLastError()) + "）";
+            ok = false;
+            break;
+        }
+        if (!available) break;
+        if (available > 1024 * 1024 - output.size()) {
+            failureReason = "OAuth token 响应超过 1 MB";
+            ok = false;
+            break;
+        }
+        const size_t offset = output.size();
+        output.resize(offset + available);
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(request, output.data() + offset, available, &readBytes) ||
+            !readBytes) {
+            failureReason = "读取 OAuth token 响应失败（WinHTTP " +
+                std::to_string(GetLastError()) + "）";
+            ok = false;
+            break;
+        }
+        output.resize(offset + readBytes);
+    }
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+static std::string getJsonScalar(const std::string& json, const char* key) {
+    const std::string token = std::string("\"") + key + "\"";
+    const size_t keyPosition = json.find(token);
+    if (keyPosition == std::string::npos) return {};
+    size_t valuePosition = keyPosition + token.size();
+    while (valuePosition < json.size() &&
+           std::isspace(static_cast<unsigned char>(json[valuePosition]))) ++valuePosition;
+    if (valuePosition >= json.size() || json[valuePosition++] != ':') return {};
+    while (valuePosition < json.size() &&
+           std::isspace(static_cast<unsigned char>(json[valuePosition]))) ++valuePosition;
+    if (valuePosition >= json.size()) return {};
+    if (json[valuePosition] == '"') return getStr(json, key);
+    const size_t start = valuePosition;
+    while (valuePosition < json.size() &&
+           std::isdigit(static_cast<unsigned char>(json[valuePosition]))) ++valuePosition;
+    return json.substr(start, valuePosition - start);
+}
+
+static std::string getLinkedLuoguAccount(const std::string& userInfo) {
+    std::string account = getJsonObject(userInfo, "luogu");
+    for (const char* containerKey : {"links", "linked", "accounts", "linked_accounts"}) {
+        if (!account.empty()) break;
+        const std::string links = getJsonObject(userInfo, containerKey);
+        account = getJsonObject(links, "luogu");
+        if (!account.empty()) break;
+        for (const char* key : {"platform", "provider", "site"}) {
+            account = findJsonObjectByStringField(links, key, "luogu");
+            if (account.empty()) account = findJsonObjectByStringField(links, key, "Luogu");
+            if (!account.empty()) break;
+        }
+    }
+    if (account.empty()) {
+        for (const char* key : {"platform", "provider", "site"}) {
+            account = findJsonObjectByStringField(userInfo, key, "luogu");
+            if (account.empty()) account = findJsonObjectByStringField(userInfo, key, "Luogu");
+            if (!account.empty()) break;
+        }
+    }
+    return account;
+}
+
+static bool waitForOAuthCallback(const std::string& expectedState,
+                                 std::string& code, std::string& failureReason,
+                                 const std::function<bool()>& openOAuthWindow) {
+    constexpr u_short CALLBACK_PORT = 45680;
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) {
+        failureReason = "无法创建 OAuth 回调监听器（" +
+            std::to_string(WSAGetLastError()) + "）";
+        return false;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(CALLBACK_PORT);
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) ==
+            SOCKET_ERROR || listen(listener, 1) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(listener);
+        failureReason = "OAuth 回调端口 45680 无法监听（" + std::to_string(error) +
+            "）；请关闭占用该端口的程序后重试";
+        return false;
+    }
+    if (!openOAuthWindow()) {
+        closesocket(listener);
+        failureReason = "无法打开 LANChat CP OAuth 授权窗口";
+        return false;
+    }
+    const ULONGLONG deadline = GetTickCount64() + 600000;
+    while (true) {
+        if (g_cpoauthCancelled.load()) {
+            closesocket(listener);
+            failureReason = "CP OAuth 授权窗口已关闭";
+            return false;
+        }
+        if (GetTickCount64() >= deadline) {
+            closesocket(listener);
+            g_bridge.requestCloseOAuthWindow();
+            failureReason = "等待 CP OAuth 授权超时";
+            return false;
+        }
+        fd_set readers;
+        FD_ZERO(&readers);
+        FD_SET(listener, &readers);
+        timeval timeout{1, 0};
+        const int ready = select(0, &readers, nullptr, nullptr, &timeout);
+        if (ready > 0) break;
+        if (ready == SOCKET_ERROR) {
+            closesocket(listener);
+            g_bridge.requestCloseOAuthWindow();
+            failureReason = "等待 CP OAuth 回调失败（" +
+                std::to_string(WSAGetLastError()) + "）";
+            return false;
+        }
+    }
+    SOCKET client = accept(listener, nullptr, nullptr);
+    closesocket(listener);
+    if (client == INVALID_SOCKET) {
+        g_bridge.requestCloseOAuthWindow();
+        failureReason = "无法接收 CP OAuth 回调（" +
+            std::to_string(WSAGetLastError()) + "）";
+        return false;
+    }
+    DWORD receiveTimeout = 10000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+        reinterpret_cast<const char*>(&receiveTimeout), sizeof(receiveTimeout));
+    char requestBuffer[8192]{};
+    const int received = recv(client, requestBuffer, sizeof(requestBuffer) - 1, 0);
+    if (received <= 0) {
+        closesocket(client);
+        g_bridge.requestCloseOAuthWindow();
+        failureReason = "读取 CP OAuth 回调失败";
+        return false;
+    }
+    const std::string request(requestBuffer, static_cast<size_t>(received));
+    const size_t lineEnd = request.find("\r\n");
+    const std::string requestLine = request.substr(0, lineEnd);
+    const size_t queryStart = requestLine.find('?');
+    const size_t queryEnd = requestLine.find(' ', queryStart);
+    const std::string callbackPath = requestLine.substr(0, queryStart);
+    const bool validPath = requestLine.rfind("GET ", 0) == 0 &&
+        callbackPath == "GET /callback";
+    const std::string query = queryStart == std::string::npos
+        ? std::string() : requestLine.substr(queryStart + 1,
+            queryEnd == std::string::npos ? std::string::npos : queryEnd - queryStart - 1);
+    const auto values = parseUrlQuery(query);
+    auto valueFor = [&values](const char* key) {
+        const auto found = values.find(key);
+        return found == values.end() ? std::string() : found->second;
+    };
+    const std::string callbackState = valueFor("state");
+    code = valueFor("code");
+    const std::string oauthError = valueFor("error");
+    const bool accepted = validPath && oauthError.empty() &&
+        !code.empty() && callbackState == expectedState;
+    const char* body = accepted
+        ? "<!doctype html><meta charset=utf-8><title>LANChat</title><p>CP OAuth login finished. You can close this window and return to LANChat.</p>"
+        : "<!doctype html><meta charset=utf-8><title>LANChat</title><p>CP OAuth login failed. Return to LANChat for details.</p>";
+    const std::string response = std::string("HTTP/1.1 ") +
+        (accepted ? "200 OK" : "400 Bad Request") +
+        "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " +
+        std::to_string(std::strlen(body)) + "\r\n\r\n" + body;
+    sendAll(client, response.data(), static_cast<int>(response.size()));
+    closesocket(client);
+    g_bridge.requestCloseOAuthWindow();
+    if (!accepted) {
+        failureReason = oauthError.empty()
+            ? "CP OAuth 回调 state 无效或缺少授权码"
+            : "CP OAuth 授权失败：" + oauthError;
+        return false;
+    }
+    return true;
 }
 
 static std::string sha256Hex(const std::vector<unsigned char>& data) {
@@ -1673,6 +2030,255 @@ static bool launchDownloadedUpdater(const std::filesystem::path& archivePath,
 }
 #endif
 
+static bool parseUnsigned(const std::string& text, uint64_t& value);
+
+static bool httpGetRange(const std::string& url, uint64_t start, uint64_t end,
+                         uint64_t expectedTotal, std::vector<unsigned char>& output,
+                         uint64_t& totalBytes, std::string& failureReason,
+                         const std::function<void(size_t)>& progressCallback = {}) {
+    output.clear();
+    totalBytes = 0;
+    const std::wstring wideUrl = utf8ToWide(url);
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = static_cast<DWORD>(-1);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (wideUrl.empty() ||
+        !WinHttpCrackUrl(wideUrl.c_str(), static_cast<DWORD>(wideUrl.size()), 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS || !parts.lpszHostName ||
+        parts.dwHostNameLength == 0) {
+        failureReason = "更新下载 URL 无效或不是 HTTPS";
+        return false;
+    }
+
+    const std::wstring agent = std::wstring(L"LANChat/") + utf8ToWide(LANCHAT_VERSION);
+    HINTERNET session = WinHttpOpen(agent.c_str(),
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        failureReason = "无法启动更新下载请求（WinHTTP " +
+            std::to_string(GetLastError()) + "）";
+        return false;
+    }
+    if (!WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000)) {
+        failureReason = "无法设置更新下载超时（WinHTTP " +
+            std::to_string(GetLastError()) + "）";
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    HINTERNET connection = WinHttpConnect(session, host.c_str(), parts.nPort, 0);
+    if (!connection) {
+        failureReason = "无法连接更新服务器（WinHTTP " +
+            std::to_string(GetLastError()) + "）";
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    if (path.empty()) path = L"/";
+    HINTERNET request = WinHttpOpenRequest(connection, L"GET", path.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!request) {
+        failureReason = "无法创建更新下载请求（WinHTTP " +
+            std::to_string(GetLastError()) + "）";
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    std::wstring headers = L"Range: bytes=" + std::to_wstring(start) + L"-" +
+        std::to_wstring(end) + L"\r\nAccept-Encoding: identity\r\n";
+    if (!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1),
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request, nullptr)) {
+        failureReason = "更新分块请求失败（WinHTTP " +
+            std::to_string(GetLastError()) + "）";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
+            WINHTTP_NO_HEADER_INDEX) || statusCode != HTTP_STATUS_PARTIAL_CONTENT) {
+        failureReason = statusCode == HTTP_STATUS_OK
+            ? "更新服务器不支持并发分块下载"
+            : "更新服务器分块请求返回 HTTP " + std::to_string(statusCode);
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+
+    DWORD rangeSize = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_RANGE,
+        WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &rangeSize, WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || rangeSize < sizeof(wchar_t)) {
+        failureReason = "更新服务器未返回有效的 Content-Range";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    std::vector<wchar_t> rangeHeader(rangeSize / sizeof(wchar_t) + 1, L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_RANGE,
+            WINHTTP_HEADER_NAME_BY_INDEX, rangeHeader.data(), &rangeSize,
+            WINHTTP_NO_HEADER_INDEX)) {
+        failureReason = "无法读取更新分块范围（WinHTTP " +
+            std::to_string(GetLastError()) + "）";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    const std::string contentRange = wideToUtf8(std::wstring(rangeHeader.data()));
+    const std::string expectedPrefix = "bytes " + std::to_string(start) + "-" +
+        std::to_string(end) + "/";
+    const size_t totalSeparator = contentRange.find('/');
+    uint64_t reportedTotal = 0;
+    if (contentRange.rfind(expectedPrefix, 0) != 0 ||
+        totalSeparator == std::string::npos ||
+        !parseUnsigned(contentRange.substr(totalSeparator + 1), reportedTotal) ||
+        reportedTotal == 0 || (expectedTotal && reportedTotal != expectedTotal)) {
+        failureReason = "更新服务器返回了不匹配的分块范围";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    totalBytes = reportedTotal;
+
+    const uint64_t requestedBytes = end - start + 1;
+    if (requestedBytes > std::numeric_limits<size_t>::max()) {
+        failureReason = "更新分块大小超出本机限制";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connection);
+        WinHttpCloseHandle(session);
+        return false;
+    }
+    output.resize(static_cast<size_t>(requestedBytes));
+    size_t receivedBytes = 0;
+    bool ok = true;
+    while (receivedBytes < output.size()) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available)) {
+            failureReason = "读取更新分块失败（WinHTTP " +
+                std::to_string(GetLastError()) + "）";
+            ok = false;
+            break;
+        }
+        if (!available) {
+            failureReason = "更新服务器提前结束了分块传输";
+            ok = false;
+            break;
+        }
+        const size_t remaining = output.size() - receivedBytes;
+        const DWORD readCapacity = static_cast<DWORD>(
+            std::min<size_t>(remaining, available));
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(request, output.data() + receivedBytes,
+                             readCapacity, &readBytes) || readBytes == 0) {
+            failureReason = "读取更新分块失败（WinHTTP " +
+                std::to_string(GetLastError()) + "）";
+            ok = false;
+            break;
+        }
+        receivedBytes += readBytes;
+        if (progressCallback) progressCallback(readBytes);
+    }
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+static void reportUpdateDownloadProgress(
+    const std::string& version, uint64_t received, uint64_t total) {
+    const unsigned percent = total
+        ? static_cast<unsigned>(std::min<uint64_t>(100, received * 100 / total)) : 0;
+    g_bridge.sendToJs("{\"type\":\"updateDownloadProgress\",\"latestVersion\":\"" +
+        jsonEscape(version) + "\",\"received\":" + std::to_string(received) +
+        ",\"total\":" + std::to_string(total) +
+        ",\"percent\":" + std::to_string(percent) + "}");
+}
+
+static bool downloadUpdateRanges(
+    const std::string& url, const std::string& version,
+    std::vector<unsigned char>& binary, std::string& failureReason) {
+    std::vector<unsigned char> probe;
+    uint64_t totalSize = 0;
+    if (!httpGetRange(url, 0, 0, 0, probe, totalSize, failureReason) ||
+        probe.size() != 1 || totalSize < 22 || totalSize > 256ull * 1024 * 1024) {
+        if (failureReason.empty()) failureReason = "更新文件大小无效或超过 256 MB";
+        return false;
+    }
+
+    constexpr size_t WORKER_COUNT = 4;
+    binary.resize(static_cast<size_t>(totalSize));
+    reportUpdateDownloadProgress(version, 0, totalSize);
+    std::atomic<uint64_t> downloaded{0};
+    std::atomic<uint64_t> lastProgressAt{GetTickCount64()};
+    std::atomic<bool> failed{false};
+    std::mutex failureMutex;
+    std::string workerFailure;
+    std::vector<std::thread> workers;
+    workers.reserve(WORKER_COUNT);
+    for (size_t worker = 0; worker < WORKER_COUNT; ++worker) {
+        const uint64_t begin = totalSize * worker / WORKER_COUNT;
+        const uint64_t end = totalSize * (worker + 1) / WORKER_COUNT - 1;
+        workers.emplace_back([&, begin, end]() {
+            if (failed.load()) return;
+            std::vector<unsigned char> chunk;
+            uint64_t responseTotal = 0;
+            std::string workerError;
+            if (!httpGetRange(url, begin, end, totalSize, chunk,
+                              responseTotal, workerError, [&](size_t bytesRead) {
+                const uint64_t current = downloaded.fetch_add(bytesRead) + bytesRead;
+                const uint64_t now = GetTickCount64();
+                uint64_t previous = lastProgressAt.load();
+                if (now - previous >= 150 &&
+                    lastProgressAt.compare_exchange_strong(previous, now)) {
+                    reportUpdateDownloadProgress(version, current, totalSize);
+                }
+            })) {
+                if (!failed.exchange(true)) {
+                    std::lock_guard<std::mutex> lock(failureMutex);
+                    workerFailure = workerError;
+                }
+                return;
+            }
+            if (chunk.size() != end - begin + 1 || responseTotal != totalSize) {
+                if (!failed.exchange(true)) {
+                    std::lock_guard<std::mutex> lock(failureMutex);
+                    workerFailure = "更新服务器返回了不完整的下载分块";
+                }
+                return;
+            }
+            std::copy(chunk.begin(), chunk.end(), binary.begin() +
+                static_cast<std::ptrdiff_t>(begin));
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    if (failed.load()) {
+        binary.clear();
+        failureReason = workerFailure.empty() ? "更新分块下载失败" : workerFailure;
+        return false;
+    }
+    if (downloaded.load() != totalSize) {
+        binary.clear();
+        failureReason = "更新分块字节数与文件大小不一致";
+        return false;
+    }
+    reportUpdateDownloadProgress(version, totalSize, totalSize);
+    return true;
+}
+
 static bool downloadVerifiedUpdate(const std::string& latestVersion,
                                   const std::string& feedUrl,
                                   const std::string& releaseAssetUrl,
@@ -1731,15 +2337,9 @@ static bool downloadVerifiedUpdate(const std::string& latestVersion,
     failureReason = "直链和镜像均未能下载通过 SHA-256 校验的 ZIP";
     for (size_t index = 0; index < urls.size(); ++index) {
         std::vector<unsigned char> candidate;
-        DWORD statusCode = 0;
         std::string downloadFailure;
-        if (!httpGet(urls[index], 256ull * 1024 * 1024, candidate,
-                     statusCode, &downloadFailure)) {
+        if (!downloadUpdateRanges(urls[index], latestVersion, candidate, downloadFailure)) {
             failureReason = downloadFailure;
-            continue;
-        }
-        if (statusCode != HTTP_STATUS_OK) {
-            failureReason = "更新源返回 HTTP " + std::to_string(statusCode);
             continue;
         }
         if (candidate.size() < 22 || candidate[0] != 'P' || candidate[1] != 'K') {
@@ -2421,6 +3021,143 @@ static bool isValidLuoguId(const std::string& id) {
         });
 }
 
+static void startCpoauthAuthorization(std::string clientSecret) {
+    if (clientSecret.size() > 2048) {
+        clearSensitiveString(clientSecret);
+        g_bridge.sendToJs("{\"type\":\"cpoauthResult\",\"success\":false,"
+                          "\"message\":\"CP OAuth 客户端密钥过长\"}");
+        return;
+    }
+    bool expected = false;
+    if (!g_cpoauthRunning.compare_exchange_strong(expected, true)) {
+        clearSensitiveString(clientSecret);
+        g_bridge.sendToJs("{\"type\":\"cpoauthResult\",\"success\":false,"
+                          "\"message\":\"CP OAuth 授权正在进行中\"}");
+        return;
+    }
+    g_cpoauthCancelled.store(false);
+    const std::string clientId = CPOAUTH_CLIENT_ID;
+    std::thread([clientId,
+                 secret = std::move(clientSecret)]() mutable {
+        auto finish = [&] {
+            clearSensitiveString(secret);
+            g_cpoauthRunning.store(false);
+        };
+        auto reportFailure = [](const std::string& message) {
+            g_bridge.sendToJs("{\"type\":\"cpoauthResult\",\"success\":false,"
+                "\"message\":\"" + jsonEscape(message) + "\"}");
+        };
+        constexpr char redirectUri[] = "http://127.0.0.1:45680/callback";
+        const std::string state = randomOAuthValue(32);
+        const std::string codeVerifier = randomOAuthValue(48);
+        std::array<unsigned char, crypto_hash_sha256_BYTES> challengeBytes{};
+        crypto_hash_sha256(challengeBytes.data(),
+            reinterpret_cast<const unsigned char*>(codeVerifier.data()),
+            static_cast<unsigned long long>(codeVerifier.size()));
+        const std::string codeChallenge = base64UrlEncode(
+            challengeBytes.data(), challengeBytes.size());
+        const std::string authorizationUrl =
+            "https://www.cpoauth.com/oauth/authorize?client_id=" +
+            formUrlEncode(clientId) + "&redirect_uri=" + formUrlEncode(redirectUri) +
+            "&response_type=code&scope=openid%20profile%20link%3Aluogu&state=" +
+            formUrlEncode(state) + "&code_challenge=" + formUrlEncode(codeChallenge) +
+            "&code_challenge_method=S256";
+        std::string code;
+        std::string failureReason;
+        const std::wstring wideAuthorizationUrl = utf8ToWide(authorizationUrl);
+        if (!waitForOAuthCallback(state, code, failureReason, [&] {
+                return g_bridge.requestOAuthWindow(wideAuthorizationUrl);
+            })) {
+            reportFailure(failureReason);
+            finish();
+            return;
+        }
+        std::string tokenForm =
+            "grant_type=authorization_code&client_id=" + formUrlEncode(clientId) +
+            "&redirect_uri=" + formUrlEncode(redirectUri) +
+            "&code=" + formUrlEncode(code) +
+            "&code_verifier=" + formUrlEncode(codeVerifier);
+        if (!secret.empty()) {
+            tokenForm += "&client_secret=" + formUrlEncode(secret);
+        }
+        std::vector<unsigned char> tokenBytes;
+        DWORD tokenStatus = 0;
+        if (!httpPostForm("https://www.cpoauth.com/api/oauth/token",
+                          tokenForm, tokenBytes, tokenStatus, failureReason)) {
+            SecureZeroMemory(tokenForm.data(), tokenForm.size());
+            reportFailure("CP OAuth token 请求失败：" + failureReason);
+            finish();
+            return;
+        }
+        SecureZeroMemory(tokenForm.data(), tokenForm.size());
+        std::string tokenResponse(tokenBytes.begin(), tokenBytes.end());
+        std::string accessToken = getStr(tokenResponse, "access_token");
+        if (tokenStatus != HTTP_STATUS_OK || accessToken.empty()) {
+            std::string detail = getStr(tokenResponse, "error_description");
+            if (detail.empty()) detail = getStr(tokenResponse, "error");
+            clearSensitiveString(accessToken);
+            clearSensitiveString(tokenResponse);
+            if (!tokenBytes.empty()) SecureZeroMemory(tokenBytes.data(), tokenBytes.size());
+            reportFailure(detail.empty()
+                ? "CP OAuth token 交换失败（HTTP " + std::to_string(tokenStatus) +
+                    "）；请检查客户端认证方式和密钥是否匹配"
+                : "CP OAuth token 交换失败：" + detail);
+            finish();
+            return;
+        }
+
+        std::vector<unsigned char> userInfoBytes;
+        DWORD userInfoStatus = 0;
+        if (!httpGet("https://www.cpoauth.com/api/oauth/userinfo", 1024 * 1024,
+                     userInfoBytes, userInfoStatus, &failureReason, nullptr, &accessToken) ||
+            userInfoStatus != HTTP_STATUS_OK) {
+            clearSensitiveString(accessToken);
+            clearSensitiveString(tokenResponse);
+            if (!tokenBytes.empty()) SecureZeroMemory(tokenBytes.data(), tokenBytes.size());
+            reportFailure(failureReason.empty()
+                ? "CP OAuth userinfo 返回 HTTP " + std::to_string(userInfoStatus)
+                : "读取 CP OAuth 用户资料失败：" + failureReason);
+            finish();
+            return;
+        }
+        clearSensitiveString(accessToken);
+        clearSensitiveString(tokenResponse);
+        if (!tokenBytes.empty()) SecureZeroMemory(tokenBytes.data(), tokenBytes.size());
+        const std::string userInfo(userInfoBytes.begin(), userInfoBytes.end());
+        const std::string linkedAccount = getLinkedLuoguAccount(userInfo);
+        std::string luoguId;
+        for (const char* key : {
+                 "platformUid", "uid", "id", "user_id", "userId"}) {
+            luoguId = getJsonScalar(linkedAccount, key);
+            if (!luoguId.empty()) break;
+        }
+        if (luoguId.empty()) {
+            for (const char* key : {"luogu_uid", "luogu_id"}) {
+                luoguId = getJsonScalar(userInfo, key);
+                if (!luoguId.empty()) break;
+            }
+        }
+        std::string displayName = getStr(linkedAccount, "platformUsername");
+        if (displayName.empty()) displayName = getStr(linkedAccount, "username");
+        if (displayName.empty()) displayName = getStr(linkedAccount, "displayName");
+        if (displayName.empty()) displayName = getStr(linkedAccount, "name");
+        if (displayName.empty()) displayName = getStr(userInfo, "luogu_username");
+        if (displayName.empty()) displayName = getStr(userInfo, "preferred_username");
+        if (displayName.empty()) displayName = getStr(userInfo, "display_name");
+        if (displayName.empty()) displayName = getStr(userInfo, "name");
+        if (!isValidLuoguId(luoguId) || luoguId.empty() || displayName.empty()) {
+            reportFailure(linkedAccount.empty()
+                ? "CP OAuth 未返回已绑定的洛谷账号；请确认授权了 link:luogu 且账号已绑定"
+                : "CP OAuth 返回的洛谷账号资料格式无效");
+            finish();
+            return;
+        }
+        g_bridge.sendToJs("{\"type\":\"cpoauthResult\",\"success\":true,\"id\":\"" +
+            jsonEscape(luoguId) + "\",\"name\":\"" + jsonEscape(displayName) + "\"}");
+        finish();
+    }).detach();
+}
+
 static void sendBubbleAppearanceToPeer(
     const std::string& ip, bool showCard,
     const std::string& textColor, const std::string& luoguId);
@@ -2617,7 +3354,7 @@ static bool compressBubbleProfileVideo(
         }
     }
 
-    for (const int videoBitrate : {800000, 550000, 350000}) {
+    for (const int videoBitrate : {1000000, 900000, 800000}) {
         std::filesystem::remove(outputPath, error);
         error.clear();
         std::wstring commandLine = quoteProcessArgument(ffmpegPath.wstring()) +
@@ -2627,8 +3364,8 @@ static bool compressBubbleProfileVideo(
             quoteProcessArgument(
                 L"scale=720:720:force_original_aspect_ratio=decrease:"
                 L"force_divisible_by=2,fps=24") +
-            L" -c:v libx264 -preset ultrafast -tune fastdecode"
-            L" -profile:v baseline -level 3.1 -b:v " +
+            L" -c:v libx264 -preset veryfast -tune fastdecode"
+            L" -profile:v high -level 3.1 -b:v " +
             std::to_wstring(videoBitrate) + L" -maxrate " +
             std::to_wstring(videoBitrate) + L" -bufsize " +
             std::to_wstring(videoBitrate * 2) +
@@ -2898,12 +3635,15 @@ static void handleBubbleAppearance(
     }
     if (action != "set") return;
     const std::string textColor = getStr(plain, "textColor");
-    const std::string luoguId = getStr(plain, "luoguId");
+    const bool cpoauthVerified = getBool(plain, "cpoauthVerified");
+    const std::string luoguId = cpoauthVerified ? getStr(plain, "luoguId") : "";
     if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) return;
     g_bridge.sendToJs("{\"type\":\"bubbleAppearanceReceived\",\"from\":\"" +
         jsonEscape(session->ip) + "\",\"showCard\":" +
         (getBool(plain, "showCard") ? "true" : "false") +
-        ",\"textColor\":\"" + textColor + "\",\"luoguId\":\"" + luoguId + "\"}");
+        ",\"textColor\":\"" + textColor + "\",\"cpoauthVerified\":" +
+        (cpoauthVerified && !luoguId.empty() ? "true" : "false") +
+        ",\"luoguId\":\"" + luoguId + "\"}");
 }
 
 static void sendBubbleAppearanceToPeer(
@@ -2913,7 +3653,9 @@ static void sendBubbleAppearanceToPeer(
         !isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) return;
     const std::string payload = "{\"version\":\"" + std::string(LANCHAT_VERSION) +
         "\",\"action\":\"set\",\"showCard\":" + (showCard ? "true" : "false") +
-        ",\"textColor\":\"" + textColor + "\",\"luoguId\":\"" + luoguId + "\"}";
+        ",\"textColor\":\"" + textColor +
+        "\",\"cpoauthVerified\":" + (!luoguId.empty() ? "true" : "false") +
+        ",\"luoguId\":\"" + luoguId + "\"}";
     sendEncryptedToIp(ip, 0x17, payload);
 }
 
@@ -4240,64 +4982,15 @@ static void handleJsMessage(const std::string& json) {
         pushStateToJs();
         return;
     }
-    if (type == "getLuoguProfile") {
-        const std::string id = getStr(json, "id");
-        const std::string requestId = getStr(json, "requestId");
-        if (id.empty() || !isValidLuoguId(id) || requestId.empty()) {
-            g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
-                jsonEscape(requestId) + "\",\"id\":\"" + jsonEscape(id) +
-                "\",\"success\":false,\"message\":\"洛谷用户 ID 无效\"}");
-            return;
-        }
-        std::thread([id, requestId]() {
-            std::vector<unsigned char> response;
-            DWORD statusCode = 0;
-            std::string failureReason;
-            if (!httpGet("https://www.luogu.com.cn/user/" + id, 2 * 1024 * 1024,
-                         response, statusCode, &failureReason) ||
-                statusCode != HTTP_STATUS_OK) {
-                const std::string message = failureReason.empty()
-                    ? "洛谷用户页返回 HTTP " + std::to_string(statusCode)
-                    : "洛谷用户资料请求失败：" + failureReason;
-                g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
-                    jsonEscape(requestId) + "\",\"id\":\"" + id +
-                    "\",\"success\":false,\"message\":\"" +
-                    jsonEscape(message) + "\"}");
-                return;
-            }
-            const std::string page(response.begin(), response.end());
-            const size_t contextId = page.find("id=\"lentille-context\"");
-            const size_t contextStart = contextId == std::string::npos
-                ? std::string::npos : page.find('>', contextId);
-            const size_t contextEnd = contextStart == std::string::npos
-                ? std::string::npos : page.find("</script>", contextStart + 1);
-            if (contextStart == std::string::npos || contextEnd == std::string::npos) {
-                g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
-                    jsonEscape(requestId) + "\",\"id\":\"" + id +
-                    "\",\"success\":false,\"message\":\"洛谷用户页格式无法识别\"}");
-                return;
-            }
-            const std::string context = page.substr(
-                contextStart + 1, contextEnd - contextStart - 1);
-            const std::string data = getJsonObject(context, "data");
-            const std::string user = getJsonObject(data, "user");
-            const std::string name = getStr(user, "name");
-            if (name.empty()) {
-                g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
-                    jsonEscape(requestId) + "\",\"id\":\"" + id +
-                    "\",\"success\":false,\"message\":\"洛谷用户资料中没有可用用户名\"}");
-                return;
-            }
-            g_bridge.sendToJs("{\"type\":\"luoguProfileResult\",\"requestId\":\"" +
-                jsonEscape(requestId) + "\",\"id\":\"" + id +
-                "\",\"success\":true,\"name\":\"" + jsonEscape(name) + "\"}");
-        }).detach();
+    if (type == "startCpoauth") {
+        startCpoauthAuthorization(getStr(json, "clientSecret"));
         return;
     }
     if (type == "setBubbleAppearance" || type == "sendBubbleAppearance") {
         const bool showCard = getBool(json, "showCard");
         const std::string textColor = getStr(json, "textColor");
-        const std::string luoguId = getStr(json, "luoguId");
+        const bool cpoauthVerified = getBool(json, "cpoauthVerified");
+        const std::string luoguId = cpoauthVerified ? getStr(json, "luoguId") : "";
         if (!isValidBubbleTextColor(textColor) || !isValidLuoguId(luoguId)) {
             g_bridge.sendToJs("{\"type\":\"bubbleAppearanceFailed\"}");
             return;
@@ -4636,6 +5329,9 @@ static void handleJsMessage(const std::string& json) {
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_SIZE) { g_bridge.resize(); return 0; }
     if (m == WM_APP + 1) { g_bridge.handlePostedMessage(l); return 0; }  // 新增
+    if (m == WM_APP + 3) { g_bridge.handleOAuthWindowRequest(l); return 0; }
+    if (m == WM_APP + 4) { g_bridge.closeOAuthWindowOnUiThread(); return 0; }
+    if (m == WM_APP + 5) { g_cpoauthCancelled.store(true); return 0; }
     if (m == WM_APP_NATIVE_NOTIFICATION) {
         std::unique_ptr<NativeNotification> notice(
             reinterpret_cast<NativeNotification*>(l));
@@ -4656,6 +5352,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (m == WM_DESTROY) {
+        g_bridge.closeOAuthWindowOnUiThread();
         g_running.store(false);
         KillTimer(h, DESKTOP_NOTIFICATION_TIMER);
         if (g_toastWindow && IsWindow(g_toastWindow)) DestroyWindow(g_toastWindow);
